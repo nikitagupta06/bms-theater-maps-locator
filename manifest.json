@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "BookMyShow Maps Locator",
+  "version": "1.0",
+  "description": "Adds an interactive map to BookMyShow ticket booking pages to visualize and locate theaters.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://nominatim.openstreetmap.org/*",
+    "https://photon.komoot.io/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.bookmyshow.com/*"
+      ],
+      "js": [
+        "page_bridge.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://*.bookmyshow.com/*"
+      ],
+      "css": [
+        "leaflet.css",
+        "content.css"
+      ],
+      "js": [
+        "leaflet.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+# macOS Finder / metadata artifacts
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editor & IDE directories
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Build, package & temporary artifacts
+node_modules/
+*.log
+*.crx
+*.pem
+*.zip
+dist/
+build/
+
+# Local environment files (if ever added)
+.env
+.env.*

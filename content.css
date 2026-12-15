@@ -1,0 +1,845 @@
+/**
+ * BookMyShow Maps Extension - Injected CSS
+ * Handles styling for the FAB, the modal dialog, loading states, theme toggling,
+ * and the split-pane layout showing theaters list on the right.
+ */
+
+/* View on Map Floating Action Button (FAB) */
+.bms-map-fab {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  z-index: 999999;
+  background: linear-gradient(135deg, #f84464 0%, #e23e57 100%);
+  color: white !important;
+  border: none !important;
+  border-radius: 30px !important;
+  padding: 12px 24px !important;
+  font-size: 15px !important;
+  font-weight: 600 !important;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
+  box-shadow: 0 4px 20px rgba(226, 62, 87, 0.4) !important;
+  cursor: pointer !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  transition: all 0.3s cubic-bezier(0.25, 0.8, 0.25, 1) !important;
+  outline: none !important;
+  line-height: 1.2 !important;
+}
+
+.bms-map-fab:hover {
+  transform: translateY(-3px) scale(1.03) !important;
+  box-shadow: 0 8px 25px rgba(226, 62, 87, 0.6) !important;
+  background: linear-gradient(135deg, #ff4c6d 0%, #eb465f 100%) !important;
+}
+
+.bms-map-fab:active {
+  transform: translateY(1px) scale(0.98) !important;
+}
+
+.bms-map-fab-icon {
+  width: 18px !important;
+  height: 18px !important;
+  fill: currentColor !important;
+  display: inline-block !important;
+}
+
+/* Modal Overlay Backdrop */
+.bms-map-overlay {
+  position: fixed !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  background: rgba(11, 13, 18, 0.75) !important;
+  backdrop-filter: blur(8px) !important;
+  z-index: 2147483647 !important; /* Above all BookMyShow elements */
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transition: opacity 0.3s ease !important;
+  box-sizing: border-box !important;
+}
+
+.bms-map-overlay.active {
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+
+/* Modal Window Container */
+.bms-map-modal {
+  width: 92vw !important;
+  max-width: 1050px !important;
+  height: 85vh !important;
+  max-height: 700px !important;
+  border-radius: 16px !important;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+  transform: scale(0.92) !important;
+  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.3s, border-color 0.3s !important;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
+  box-sizing: border-box !important;
+}
+
+.bms-map-overlay.active .bms-map-modal {
+  transform: scale(1) !important;
+}
+
+/* Dark Theme Default Classes */
+.bms-map-modal.bms-theme-dark {
+  background: #1e222b !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  color: #ffffff !important;
+}
+
+/* Light Theme Classes */
+.bms-map-modal.bms-theme-light {
+  background: #ffffff !important;
+  border: 1px solid #d1d5db !important;
+  color: #1f2937 !important;
+}
+
+/* Modal Header */
+.bms-map-header {
+  padding: 16px 24px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 16px !important;
+  flex-shrink: 0 !important;
+  box-sizing: border-box !important;
+  transition: background 0.3s, border-color 0.3s !important;
+}
+
+.bms-theme-dark .bms-map-header {
+  background: #252a36 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+
+.bms-theme-light .bms-map-header {
+  background: #f3f4f6 !important;
+  border-bottom: 1px solid #e5e7eb !important;
+}
+
+.bms-map-title-wrapper {
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+}
+
+.bms-map-title {
+  font-size: 18px !important;
+  font-weight: 700 !important;
+  margin: 0 !important;
+  line-height: 1.2 !important;
+}
+
+.bms-theme-dark .bms-map-title { color: #ffffff !important; }
+.bms-theme-light .bms-map-title { color: #111827 !important; }
+
+/* Status Badges */
+.bms-map-badge {
+  padding: 3px 10px !important;
+  border-radius: 12px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  border-width: 1px !important;
+  border-style: solid !important;
+}
+
+.bms-theme-dark .bms-map-badge {
+  background: rgba(248, 68, 100, 0.15) !important;
+  color: #f84464 !important;
+  border-color: rgba(248, 68, 100, 0.25) !important;
+}
+
+.bms-theme-light .bms-map-badge {
+  background: rgba(248, 68, 100, 0.08) !important;
+  color: #e23e57 !important;
+  border-color: rgba(248, 68, 100, 0.15) !important;
+}
+
+#bms-header-progress {
+  max-width: 240px !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+/* Modal Actions Header Bar */
+.bms-map-controls {
+  display: flex !important;
+  align-items: center !important;
+  gap: 12px !important;
+}
+
+.bms-map-label {
+  font-size: 13px !important;
+  font-weight: 600 !important;
+}
+
+.bms-theme-dark .bms-map-label { color: rgba(255, 255, 255, 0.6) !important; }
+.bms-theme-light .bms-map-label { color: #4b5563 !important; }
+
+#bms-city-badge {
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  padding: 4px 12px !important;
+  border-radius: 6px !important;
+}
+
+.bms-theme-dark #bms-city-badge {
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+.bms-theme-light #bms-city-badge {
+  background: #e5e7eb !important;
+  color: #1f2937 !important;
+  border-color: #d1d5db !important;
+}
+
+/* Buttons and Theme Toggle styling */
+.bms-map-btn {
+  background: #2f3647 !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  color: white !important;
+  padding: 8px !important;
+  border-radius: 8px !important;
+  cursor: pointer !important;
+  transition: all 0.2s !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  outline: none !important;
+  box-sizing: border-box !important;
+}
+
+.bms-theme-light .bms-map-btn {
+  background: #e5e7eb !important;
+  border: 1px solid #d1d5db !important;
+  color: #374151 !important;
+}
+
+.bms-theme-dark .bms-map-btn:hover {
+  background: #3e475d !important;
+  border-color: rgba(255, 255, 255, 0.2) !important;
+}
+
+.bms-theme-light .bms-map-btn:hover {
+  background: #d1d5db !important;
+  color: #111827 !important;
+}
+
+.bms-map-close-btn {
+  background: none !important;
+  border: none !important;
+  font-size: 28px !important;
+  cursor: pointer !important;
+  line-height: 1 !important;
+  padding: 4px !important;
+  transition: color 0.2s !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  outline: none !important;
+}
+
+.bms-theme-dark .bms-map-close-btn { color: rgba(255, 255, 255, 0.5) !important; }
+.bms-theme-light .bms-map-close-btn { color: #6b7280 !important; }
+
+.bms-theme-dark .bms-map-close-btn:hover { color: #ffffff !important; }
+.bms-theme-light .bms-map-close-btn:hover { color: #111827 !important; }
+
+/* Theme Icon */
+.bms-theme-icon {
+  width: 16px !important;
+  height: 16px !important;
+  fill: currentColor !important;
+}
+
+/* Split Pane Layout (Map left, Sidebar right) */
+.bms-map-content {
+  flex: 1 !important;
+  position: relative !important;
+  display: flex !important;
+  flex-direction: row !important;
+  min-height: 100px !important;
+  box-sizing: border-box !important;
+}
+
+.bms-map-element {
+  flex: 1 !important;
+  height: 100% !important;
+  z-index: 1 !important;
+}
+
+/* Right-Side Sidebar Panel Overlay */
+.bms-map-sidebar {
+  width: 310px !important;
+  flex-shrink: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+  transition: background 0.3s, border-color 0.3s !important;
+  box-sizing: border-box !important;
+}
+
+.bms-theme-dark .bms-map-sidebar {
+  background: #1a1e26 !important;
+  border-left: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+
+.bms-theme-light .bms-map-sidebar {
+  background: #f9fafb !important;
+  border-left: 1px solid #e5e7eb !important;
+}
+
+.bms-sidebar-header {
+  padding: 12px 16px !important;
+  font-size: 13px !important;
+  font-weight: 700 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.5px !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
+}
+
+.bms-theme-dark .bms-sidebar-header {
+  color: rgba(255, 255, 255, 0.5) !important;
+  border-bottom-color: rgba(255, 255, 255, 0.06) !important;
+}
+
+.bms-theme-light .bms-sidebar-header {
+  color: #6b7280 !important;
+  border-bottom-color: #e5e7eb !important;
+}
+
+/* Sidebar Filter Bar */
+.bms-sidebar-filters {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  padding: 10px 14px !important;
+  box-sizing: border-box !important;
+  border-bottom: 1px solid #e5e7eb !important;
+}
+
+.bms-theme-dark .bms-sidebar-filters {
+  border-bottom-color: rgba(255, 255, 255, 0.06) !important;
+}
+
+.bms-sidebar-search {
+  flex: 1 !important;
+  min-width: 0 !important;
+  padding: 6px 10px !important;
+  border-radius: 6px !important;
+  font-size: 12px !important;
+  font-family: inherit !important;
+  outline: none !important;
+  border: 1px solid #d1d5db !important;
+  transition: border-color 0.15s ease !important;
+}
+
+.bms-theme-dark .bms-sidebar-search {
+  background: #232834 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #ffffff !important;
+}
+
+.bms-theme-light .bms-sidebar-search {
+  background: #ffffff !important;
+  color: #111827 !important;
+}
+
+.bms-sidebar-search:focus {
+  border-color: #f84464 !important;
+}
+
+.bms-starred-filter-btn {
+  flex-shrink: 0 !important;
+  padding: 6px 10px !important;
+  border-radius: 6px !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  font-family: inherit !important;
+  cursor: pointer !important;
+  border: 1px solid #d1d5db !important;
+  transition: all 0.15s ease !important;
+}
+
+.bms-theme-dark .bms-starred-filter-btn {
+  background: #232834 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: rgba(255, 255, 255, 0.78) !important;
+}
+
+.bms-theme-light .bms-starred-filter-btn {
+  background: #ffffff !important;
+  color: #4b5563 !important;
+}
+
+.bms-starred-filter-btn.active {
+  background: rgba(255, 152, 0, 0.16) !important;
+  border-color: #ff9800 !important;
+  color: #d97706 !important;
+}
+
+.bms-theme-dark .bms-starred-filter-btn.active {
+  color: #fbbf24 !important;
+}
+
+/* Sidebar List */
+.bms-sidebar-list {
+  flex: 1 !important;
+  overflow-y: auto !important;
+  list-style: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  box-sizing: border-box !important;
+}
+
+/* Scrollbar Customization for Dark/Light mode */
+.bms-theme-dark .bms-sidebar-list::-webkit-scrollbar {
+  width: 6px !important;
+}
+.bms-theme-dark .bms-sidebar-list::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12) !important;
+  border-radius: 3px !important;
+}
+.bms-theme-light .bms-sidebar-list::-webkit-scrollbar {
+  width: 6px !important;
+}
+.bms-theme-light .bms-sidebar-list::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.1) !important;
+  border-radius: 3px !important;
+}
+
+/* Sidebar List Item */
+.bms-sidebar-item {
+  padding: 12px 16px !important;
+  cursor: pointer !important;
+  display: flex !important;
+  align-items: flex-start !important;
+  gap: 12px !important;
+  transition: background 0.2s ease, border 0.2s !important;
+  box-sizing: border-box !important;
+  text-align: left !important;
+}
+
+.bms-theme-dark .bms-sidebar-item {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04) !important;
+}
+
+.bms-theme-light .bms-sidebar-item {
+  border-bottom: 1px solid #f3f4f6 !important;
+}
+
+.bms-theme-dark .bms-sidebar-item:hover {
+  background: rgba(255, 255, 255, 0.03) !important;
+}
+
+.bms-theme-light .bms-sidebar-item:hover {
+  background: #f3f4f6 !important;
+}
+
+/* Selected item styling */
+.bms-sidebar-item.selected {
+  border-left: 3px solid #f84464 !important;
+  padding-left: 13px !important;
+}
+
+.bms-theme-dark .bms-sidebar-item.selected {
+  background: rgba(248, 68, 100, 0.08) !important;
+}
+
+.bms-theme-light .bms-sidebar-item.selected {
+  background: rgba(248, 68, 100, 0.05) !important;
+}
+
+/* Status Indicator Dots */
+.bms-item-status {
+  width: 8px !important;
+  height: 8px !important;
+  border-radius: 50% !important;
+  margin-top: 5px !important;
+  flex-shrink: 0 !important;
+}
+
+.bms-item-status.success {
+  background: #4caf50 !important;
+  box-shadow: 0 0 8px rgba(76, 175, 80, 0.4) !important;
+}
+
+.bms-item-status.approx {
+  background: #f59e0b !important;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.45) !important;
+}
+
+.bms-item-status.fail {
+  background: #f44336 !important;
+  box-shadow: 0 0 8px rgba(244, 67, 54, 0.4) !important;
+}
+
+.bms-approx-tag {
+  display: inline-block !important;
+  margin-left: 5px !important;
+  padding: 1px 5px !important;
+  border-radius: 4px !important;
+  font-size: 9px !important;
+  font-weight: 700 !important;
+  background: rgba(245, 158, 11, 0.16) !important;
+  color: #b45309 !important;
+  vertical-align: middle !important;
+}
+
+.bms-theme-dark .bms-approx-tag {
+  color: #fbbf24 !important;
+}
+
+.bms-item-details {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 4px !important;
+  flex: 1 !important;
+}
+
+.bms-item-name {
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  line-height: 1.35 !important;
+  margin: 0 !important;
+  word-break: break-word !important;
+}
+
+.bms-theme-dark .bms-item-name { color: #ffffff !important; }
+.bms-theme-light .bms-item-name { color: #1f2937 !important; }
+
+/* Distance styling */
+.bms-item-distance {
+  color: #f84464 !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  margin: 0 !important;
+  line-height: 1 !important;
+}
+
+.bms-item-distance svg {
+  width: 10px;
+  height: 10px;
+  fill: currentColor;
+}
+
+.bms-item-address {
+  font-size: 11px !important;
+  line-height: 1.3 !important;
+  margin: 0 !important;
+}
+
+.bms-theme-dark .bms-item-address { color: rgba(255, 255, 255, 0.45) !important; }
+.bms-theme-light .bms-item-address { color: #6b7280 !important; }
+
+/* Responsive adjustments for smaller laptop viewports */
+@media (max-width: 900px) {
+  .bms-map-header {
+    padding: 12px 14px !important;
+    flex-wrap: wrap !important;
+    gap: 10px !important;
+  }
+  .bms-map-sidebar {
+    width: 260px !important;
+  }
+}
+
+/* Beautiful Leaflet Theme-Dependent Popup Styles */
+.leaflet-popup-content-wrapper {
+  border-radius: 10px !important;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35) !important;
+  padding: 8px 12px !important;
+  transition: background 0.3s, border-color 0.3s !important;
+}
+
+.leaflet-popup-tip {
+  transition: background 0.3s, border-color 0.3s !important;
+}
+
+/* Dark mode popups */
+.bms-theme-dark .leaflet-popup-content-wrapper {
+  background: #252a36 !important;
+  color: white !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+}
+.bms-theme-dark .leaflet-popup-tip {
+  background: #252a36 !important;
+  border: 1.5px solid rgba(255, 255, 255, 0.1) !important;
+}
+.bms-theme-dark .leaflet-popup-close-button {
+  color: rgba(255, 255, 255, 0.5) !important;
+}
+
+/* Light mode popups */
+.bms-theme-light .leaflet-popup-content-wrapper {
+  background: #ffffff !important;
+  color: #1f2937 !important;
+  border: 1px solid #d1d5db !important;
+}
+.bms-theme-light .leaflet-popup-tip {
+  background: #ffffff !important;
+  border: 1.5px solid #d1d5db !important;
+}
+.bms-theme-light .leaflet-popup-close-button {
+  color: #6b7280 !important;
+}
+
+.leaflet-popup-close-button:hover {
+  color: #f84464 !important;
+  background: transparent !important;
+}
+
+/* Popup Content Layout */
+.bms-popup-content {
+  margin: 4px 0 !important;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
+}
+
+.bms-popup-title {
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  margin: 0 0 6px 0 !important;
+  line-height: 1.3 !important;
+}
+.bms-theme-dark .bms-popup-title { color: #ffffff !important; }
+.bms-theme-light .bms-popup-title { color: #111827 !important; }
+
+.bms-popup-approx {
+  display: inline-block !important;
+  margin-bottom: 6px !important;
+  padding: 2px 6px !important;
+  border-radius: 4px !important;
+  font-size: 10px !important;
+  font-weight: 600 !important;
+  background: rgba(245, 158, 11, 0.16) !important;
+  color: #b45309 !important;
+}
+
+.bms-theme-dark .bms-popup-approx {
+  color: #fbbf24 !important;
+}
+
+.bms-popup-details {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 4px !important;
+}
+
+.bms-popup-detail-row {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  font-size: 11px !important;
+}
+.bms-theme-dark .bms-popup-detail-row { color: rgba(255, 255, 255, 0.6) !important; }
+.bms-theme-light .bms-popup-detail-row { color: #4b5563 !important; }
+
+.bms-popup-icon {
+  width: 12px !important;
+  height: 12px !important;
+  fill: #f84464 !important;
+}
+
+.bms-popup-address {
+  font-size: 11px !important;
+  margin: 6px 0 0 0 !important;
+  line-height: 1.3 !important;
+  border-top-width: 1px !important;
+  border-top-style: solid !important;
+  padding-top: 6px !important;
+}
+
+.bms-theme-dark .bms-popup-address {
+  color: rgba(255, 255, 255, 0.45) !important;
+  border-top-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+.bms-theme-light .bms-popup-address {
+  color: #6b7280 !important;
+  border-top-color: #e5e7eb !important;
+}
+
+.bms-popup-actions {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  margin-top: 8px !important;
+}
+
+.bms-popup-directions {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  color: #f84464 !important;
+  text-decoration: none !important;
+}
+
+.bms-popup-directions:hover {
+  text-decoration: underline !important;
+}
+
+.bms-popup-directions.secondary,
+.bms-popup-jump-btn {
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  font-family: inherit !important;
+  padding: 3px 8px !important;
+  border-radius: 5px !important;
+  cursor: pointer !important;
+  text-decoration: none !important;
+  border: 1px solid rgba(248, 68, 100, 0.35) !important;
+  background: rgba(248, 68, 100, 0.08) !important;
+  color: #f84464 !important;
+  transition: all 0.15s ease !important;
+}
+
+.bms-popup-jump-btn:hover,
+.bms-popup-directions.secondary:hover {
+  background: rgba(248, 68, 100, 0.16) !important;
+  text-decoration: none !important;
+}
+
+/* Dark mode map styling via tile-pane filter (keeps markers & popups true-color) */
+.bms-theme-dark .leaflet-container {
+  background: #1a1e26 !important;
+}
+
+.bms-theme-light .leaflet-container {
+  background: #f3f4f6 !important;
+}
+
+.bms-theme-dark .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%) !important;
+}
+
+.bms-theme-dark .leaflet-bar a {
+  background-color: #252a36 !important;
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.15) !important;
+}
+
+.bms-theme-dark .leaflet-bar a:hover {
+  background-color: #3e475d !important;
+}
+
+.bms-theme-dark .leaflet-control-attribution {
+  background: rgba(26, 30, 38, 0.85) !important;
+  color: rgba(255, 255, 255, 0.65) !important;
+}
+
+.bms-theme-dark .leaflet-control-attribution a {
+  color: #ff6c84 !important;
+}
+
+/* Sidebar Favorite Star Animation */
+.bms-sidebar-star {
+  transition: transform 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important;
+}
+
+.bms-sidebar-star:hover {
+  transform: scale(1.22) !important;
+}
+
+.bms-sidebar-star:active {
+  transform: scale(0.9) !important;
+}
+
+/* Main Page Star Injection Styling */
+.bms-main-page-star {
+  display: inline-flex !important;
+  align-items: center !important;
+  vertical-align: middle !important;
+  margin-left: 8px !important;
+  cursor: pointer !important;
+  transition: transform 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important;
+}
+
+.bms-main-page-star:hover {
+  transform: scale(1.25) !important;
+}
+
+.bms-main-page-star:active {
+  transform: scale(0.9) !important;
+}
+
+.bms-star-svg {
+  transition: fill 0.2s, transform 0.2s !important;
+}
+
+/* Popup Favorite Star Animation */
+.bms-popup-star {
+  display: inline-flex !important;
+  align-items: center !important;
+  cursor: pointer !important;
+  transition: transform 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important;
+}
+
+.bms-popup-star:hover {
+  transform: scale(1.22) !important;
+}
+
+.bms-popup-star:active {
+  transform: scale(0.9) !important;
+}
+
+
+/* Select Dropdown Styling */
+.bms-map-input {
+  border-radius: 6px !important;
+  outline: none !important;
+  cursor: pointer !important;
+  font-family: inherit !important;
+  font-weight: 500 !important;
+  transition: border-color 0.2s, background-color 0.2s !important;
+  border-width: 1px !important;
+  border-style: solid !important;
+}
+
+.bms-theme-dark .bms-map-input {
+  background-color: #2f3647 !important;
+  border-color: rgba(255, 255, 255, 0.15) !important;
+  color: #ffffff !important;
+}
+
+.bms-theme-light .bms-map-input {
+  background-color: #ffffff !important;
+  border-color: #d1d5db !important;
+  color: #1f2937 !important;
+}
+
+.bms-theme-dark .bms-map-input:hover {
+  border-color: rgba(255, 255, 255, 0.3) !important;
+}
+
+.bms-theme-light .bms-map-input:hover {
+  border-color: #9ca3af !important;
+}
+
+/* Ensure the option elements are styled correctly on different OS/browsers */
+.bms-theme-dark .bms-map-input option {
+  background-color: #1a1f2c !important;
+  color: #ffffff !important;
+}
+
+.bms-theme-light .bms-map-input option {
+  background-color: #ffffff !important;
+  color: #1f2937 !important;
+}
