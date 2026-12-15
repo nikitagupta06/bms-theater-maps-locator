@@ -1,4 +1,4 @@
-# BookMyShow Maps Locator
+# BookMyShow Theater Maps Locator
 
 A browser extension (Manifest V3) that adds a live **Theater Map** overlay to BookMyShow movie booking (`/buytickets`) pages so you can see listed cinemas geographically across your city at a glance.
 
@@ -12,7 +12,7 @@ A browser extension (Manifest V3) that adds a live **Theater Map** overlay to Bo
 
 BookMyShow lets you sort theaters by straight-line distance, which doesn't tell you **which direction** two cinemas lie in. If you're planning a trip toward one mall or part of town, a flat list makes it hard to spot backup theaters in the same corridor.
 
-**BookMyShow Maps Locator** turns any movie showtimes page into an interactive geographic view—automatically resolving theater locations across your city.
+**BookMyShow Theater Maps Locator** turns any movie showtimes page into an interactive geographic view—automatically resolving theater locations across your city.
 
 ---
 

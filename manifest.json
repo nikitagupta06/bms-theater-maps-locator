@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "BookMyShow Maps Locator",
+  "name": "BookMyShow Theater Maps Locator",
   "version": "1.0",
   "description": "Adds an interactive map to BookMyShow ticket booking pages to visualize and locate theaters.",
   "icons": {

@@ -1,5 +1,5 @@
 /**
- * BookMyShow Maps Extension - Content Script
+ * BookMyShow Theater Maps Locator - Content Script
  * Scrapes theater listings, injects the Map FAB, manages the modal overlay,
  * caches geocoding coordinates, handles theme switching, lists theaters in a sidebar,
  * calculates user-to-theater distances, syncs favorites using extension local storage,

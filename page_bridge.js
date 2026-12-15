@@ -1,5 +1,5 @@
 /**
- * BookMyShow Maps Extension - Page Bridge (MAIN World)
+ * BookMyShow Theater Maps Locator - Page Bridge (MAIN World)
  * Passively inspects fetch/XHR JSON responses and initial hydration state on BookMyShow
  * booking pages to capture exact venue addresses and coordinates without altering responses.
  */

@@ -1,5 +1,5 @@
 /**
- * BookMyShow Maps Extension - Background Service Worker
+ * BookMyShow Theater Maps Locator - Background Service Worker
  * Automatically resolves theater locations using keyless multi-source geocoding
  * (Photon + OpenStreetMap Nominatim), city-biased spatial filtering, and
  * approximate area fallback (no manual overrides or hardcoded city lists).
