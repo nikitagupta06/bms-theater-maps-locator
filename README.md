@@ -1,6 +1,8 @@
 # BookMyShow Maps Locator
 
-An interactive Chrome / Chromium / Dia browser extension (Manifest V3) that adds a live **Theater Map** overlay to BookMyShow movie booking (`/buytickets`) pages so you can see listed cinemas geographically across your city at a glance.
+A browser extension (Manifest V3) that adds a live **Theater Map** overlay to BookMyShow movie booking (`/buytickets`) pages so you can see listed cinemas geographically across your city at a glance.
+
+[Install (Load Unpacked)](#installation-load-unpacked) · [Key Features](#key-features--what-to-expect) · [Architecture](#architecture)
 
 > **Disclaimer:** This is an unofficial personal/portfolio browser extension built for convenience. It is not affiliated with, endorsed by, or connected to BookMyShow.
 
