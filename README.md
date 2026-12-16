@@ -29,6 +29,10 @@ BookMyShow lets you sort theaters by straight-line distance, which doesn't tell 
 - **Light/Dark Theme, Resilient Tiles & Local Cache**  
   Switch between Light and Dark themes, fall back smoothly from OpenStreetMap tiles (`tile.openstreetmap.org`) to Esri World Street Map (`server.arcgisonline.com`), and cache resolved pins locally in `chrome.storage.local`.
 
+| Light Theme | Dark Theme |
+| :---: | :---: |
+| ![Theater Map Light Theme showing Bengaluru cinemas](docs/preview-light.jpg) | ![Theater Map Dark Theme showing Bengaluru cinemas](docs/preview-dark.jpg) |
+
 ---
 
 ## Architecture
