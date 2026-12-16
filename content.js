@@ -2,20 +2,23 @@
  * BookMyShow Theater Maps Locator - Content Script
  * Scrapes theater listings, injects the Map FAB, manages the modal overlay,
  * caches geocoding coordinates, handles theme switching, lists theaters in a sidebar,
- * calculates user-to-theater distances, syncs favorites using extension local storage,
- * injects star icons next to BookMyShow hearts, and plots markers onto the map.
+ * calculates user-to-theater distances, and plots markers onto the map.
  */
 
 // Global state variables
-const CACHE_SCHEMA_VERSION = 3;
+const CACHE_SCHEMA_VERSION = 4;
+const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7-day TTL for exact persistent pin cache
 const MAX_PERSISTENT_CACHE_ENTRIES = 300;
+const INITIAL_PAGE_PATHNAME = window.location.pathname;
 const geocodeCache = new Map();  // Cache for geocoded theaters: "theatername|city" -> result
 const activeMarkers = new Map();  // Map to hold references to Leaflet markers: "theatername" -> L.marker
 const venueMetadataMap = new Map(); // Page JSON & DOM metadata: "theatername" -> { venueCode?, address?, lat?, lon? }
 const pendingShowcaseRequests = new Map(); // requestId -> resolve callback for MAIN-world BMS Showcase API
 let nextShowcaseRequestId = 1;
-let userCoords = null;            // Stores user's geolocation lat/lon
-let starredTheaters = new Set();  // Set of starred theater name strings (normalized)
+let persistentSaveTimer = null;   // Debounces persistent storage writes during batch resolution
+let userCoords = null;            // Stores session geolocation lat/lon (never persisted across browser restarts)
+let locateMeExplicit = false;     // True after user explicitly triggers Locate Me in this tab
+let geoPermissionBound = false;   // Ensures Permissions API change listener is registered once
 let currentResults = [];          // Caches the results of the currently viewed list of theaters
 let currentCity = '';             // Caches the current scraped city
 let currentTheme = 'light';       // Current modal theme: 'dark' or 'light'
@@ -23,12 +26,112 @@ let tileLayerInstance = null;     // Leaflet tile layer reference
 let map = null;                   // Leaflet map instance
 let userLocationMarker = null;    // Reference to user GPS marker to avoid duplicates
 let currentGeocodePort = null;    // Port communication with background service worker
-let lastPathname = window.location.pathname; // Stores last path to detect date changes
-let domObserver = null;           // Single MutationObserver instance for booking page
+let lastPathname = window.location.pathname; // Stores last path to detect route/date changes
+let lastScrapedCity = '';         // Tracks last active city to detect SPA city switches
 let modalKeydownBound = false;    // Ensures Escape listener is only registered once
 let activeGeocodeRunId = 0;       // Cancellation token to abort stale port/fallback loops
+let activeModalOpenId = 0;        // Cancellation token to abort stale async handleFabClick runs
+let statusNoticeTimer = null;     // Auto-hide timer for header status/error notices
+let statusNoticeExpiresAt = 0;    // Prevents async finishGeocoding from clearing active notices
 let sidebarSearchQuery = '';      // Active sidebar search filter text
-let filterStarredOnly = false;    // Active starred-only sidebar/map filter
+let cachedSsrKey = '';            // Memoizes parsed SSR <script> theater names for INITIAL_PAGE_PATHNAME
+let cachedSsrTheaters = null;
+let showcaseBlockedUntil = 0;     // Cooldown timestamp if BMS returns 403/429 on Showcase RPC
+let lastIntervalCityCheckAt = 0;  // Throttles fallback city checks inside 1s SPA interval
+let spaWatcherInterval = null;    // Interval timer monitoring SPA URL/city transitions
+
+function isExtensionContextValid() {
+  try {
+    return typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.id);
+  } catch (e) {
+    return false;
+  }
+}
+
+// Default city center coordinates (used for initial map centering & spatial validation)
+const CITY_DEFAULT_COORDS = {
+  'bengaluru': [12.9716, 77.5946],
+  'bangalore': [12.9716, 77.5946],
+  'lucknow': [26.8467, 80.9462],
+  'mumbai': [19.0760, 72.8777],
+  'navi mumbai': [19.0330, 73.0297],
+  'delhi': [28.6139, 77.2090],
+  'delhi ncr': [28.6139, 77.2090],
+  'new delhi': [28.6139, 77.2090],
+  'noida': [28.5355, 77.3910],
+  'greater noida': [28.4744, 77.5040],
+  'gurugram': [28.4595, 77.0266],
+  'gurgaon': [28.4595, 77.0266],
+  'hyderabad': [17.3850, 78.4867],
+  'chennai': [13.0827, 80.2707],
+  'pune': [18.5204, 73.8567],
+  'kolkata': [22.5726, 88.3639],
+  'ahmedabad': [23.0225, 72.5714],
+  'jaipur': [26.9124, 75.7873],
+  'chandigarh': [30.7333, 76.7794],
+  'kochi': [9.9312, 76.2673],
+  'indore': [22.7196, 75.8577],
+  'surat': [21.1702, 72.8311],
+  'nagpur': [21.1458, 79.0882],
+  'bhopal': [23.2599, 77.4126]
+};
+
+function normalizeCityName(city) {
+  const lower = String(city || '').toLowerCase().replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+  if (lower === 'bangalore') return 'bengaluru';
+  if (lower === 'gurgaon') return 'gurugram';
+  if (lower === 'delhi' || lower === 'new delhi' || lower === 'national capital region ncr' || lower === 'ncr' || lower === 'delhi ncr') return 'delhi ncr';
+  return lower;
+}
+
+function getCityCenterCoords(city) {
+  const raw = String(city || '').toLowerCase().replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+  const norm = normalizeCityName(city);
+  return CITY_DEFAULT_COORDS[raw] || CITY_DEFAULT_COORDS[norm] || null;
+}
+
+function isCoordValidForCity(lat, lon, city, maxKm = 75) {
+  const numLat = Number(lat);
+  const numLon = Number(lon);
+  if (!Number.isFinite(numLat) || !Number.isFinite(numLon)) return false;
+  if (numLat < 6 || numLat > 38 || numLon < 68 || numLon > 98) return false;
+  const center = getCityCenterCoords(city);
+  if (!center) return true;
+  return getHaversineDistance(center[0], center[1], numLat, numLon) <= maxKm;
+}
+
+function doesVenueSlugConflictWithCity(venueSlug, targetCity) {
+  if (!venueSlug || !targetCity) return false;
+  const slugCenter = getCityCenterCoords(venueSlug);
+  const cityCenter = getCityCenterCoords(targetCity);
+  if (slugCenter && cityCenter) {
+    return getHaversineDistance(slugCenter[0], slugCenter[1], cityCenter[0], cityCenter[1]) > 100;
+  }
+  return false;
+}
+
+function cityNameToBmsSlug(city) {
+  const norm = normalizeCityName(city);
+  if (!norm) return '';
+  if (norm === 'delhi ncr') return 'delhi-ncr';
+  return norm.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+function resolveNearestKnownCity(lat, lon, maxKm = 55) {
+  const numLat = Number(lat);
+  const numLon = Number(lon);
+  if (!Number.isFinite(numLat) || !Number.isFinite(numLon)) return '';
+  let bestKey = '';
+  let bestDist = Infinity;
+  for (const [cityKey, coords] of Object.entries(CITY_DEFAULT_COORDS)) {
+    const dist = getHaversineDistance(numLat, numLon, coords[0], coords[1]);
+    if (dist <= maxKm && dist < bestDist) {
+      bestDist = dist;
+      bestKey = cityKey;
+    }
+  }
+  return bestKey ? formatCitySlug(normalizeCityName(bestKey).replace(/\s+/g, '-')) : '';
+}
 
 // Utility: Escape HTML safely to prevent DOM injection
 function escapeHtml(str) {
@@ -109,34 +212,175 @@ function isValidTheaterName(name) {
   return true;
 }
 
-// Helper to save bounded exact successful geocode entries (never temporary approximations)
-function savePersistentGeocodeCache() {
-  if (chrome.storage && chrome.storage.local) {
-    const entries = [];
-    for (const [key, val] of geocodeCache.entries()) {
-      if (val && val.success && !val.approximate && Number.isFinite(val.lat) && Number.isFinite(val.lon)) {
-        entries.push([key, val]);
+// Helper to flush bounded exact successful geocode entries (never temporary approximations)
+function flushPersistentGeocodeCache() {
+  if (persistentSaveTimer) {
+    clearTimeout(persistentSaveTimer);
+    persistentSaveTimer = null;
+  }
+  if (!isExtensionContextValid()) return;
+  try {
+    if (chrome.storage && chrome.storage.local) {
+      const now = Date.now();
+      const entries = [];
+      for (const [key, val] of geocodeCache.entries()) {
+        const keyCity = (key.split('|')[1] || '').trim();
+        if (
+          val && val.success && !val.approximate &&
+          Number.isFinite(val.lat) && Number.isFinite(val.lon) &&
+          isCoordValidForCity(val.lat, val.lon, keyCity, 75)
+        ) {
+          entries.push([key, { ...val, cachedAt: Number.isFinite(val.cachedAt) ? val.cachedAt : now }]);
+        }
+      }
+      const capped = entries.slice(-MAX_PERSISTENT_CACHE_ENTRIES);
+      const obj = {};
+      for (const [key, val] of capped) {
+        obj[key] = val;
+      }
+      chrome.storage.local.set({ persistentGeocodeCache: obj, cacheSchemaVersion: CACHE_SCHEMA_VERSION });
+    }
+  } catch (e) {}
+}
+
+// Debounces storage writes during batch resolution (pass immediate = true on reload/explicit clear)
+function savePersistentGeocodeCache(immediate = false) {
+  if (!isExtensionContextValid()) return;
+  try {
+    if (!chrome.storage || !chrome.storage.local) return;
+  } catch (e) {
+    return;
+  }
+  if (immediate) {
+    flushPersistentGeocodeCache();
+    return;
+  }
+  if (persistentSaveTimer) {
+    clearTimeout(persistentSaveTimer);
+  }
+  persistentSaveTimer = setTimeout(() => {
+    flushPersistentGeocodeCache();
+  }, 600);
+}
+
+function clearUserLocation({ removeFromMap = true } = {}) {
+  const hadCoords = Boolean(userCoords);
+  userCoords = null;
+  locateMeExplicit = false;
+  if (removeFromMap && map && userLocationMarker) {
+    try {
+      map.removeLayer(userLocationMarker);
+    } catch (e) {}
+    userLocationMarker = null;
+  }
+  if (isExtensionContextValid()) {
+    try {
+      if (chrome.storage && chrome.storage.local) {
+        chrome.storage.local.remove('userCoords');
+      }
+    } catch (e) {}
+  }
+  return hadCoords;
+}
+
+function shouldShowUserLocationForCity(city = currentCity) {
+  if (!userCoords || !Number.isFinite(userCoords.lat) || !Number.isFinite(userCoords.lon)) {
+    return false;
+  }
+  if (locateMeExplicit) return true;
+  const targetCity = city || scrapeCity();
+  if (!targetCity) return false;
+  const center = getCityCenterCoords(targetCity);
+  if (center) {
+    return getHaversineDistance(center[0], center[1], userCoords.lat, userCoords.lon) <= 100;
+  }
+  for (const r of currentResults) {
+    if (r && r.success && Number.isFinite(r.lat) && Number.isFinite(r.lon)) {
+      if (getHaversineDistance(r.lat, r.lon, userCoords.lat, userCoords.lon) <= 100) {
+        return true;
       }
     }
-    const capped = entries.slice(-MAX_PERSISTENT_CACHE_ENTRIES);
-    const obj = {};
-    for (const [key, val] of capped) {
-      obj[key] = val;
-    }
-    chrome.storage.local.set({ persistentGeocodeCache: obj, cacheSchemaVersion: CACHE_SCHEMA_VERSION });
   }
+  return false;
+}
+
+function refreshLocationViews() {
+  if (map) {
+    plotUserLocation();
+  }
+  if (currentResults.length > 0 && currentCity) {
+    if (map) {
+      renderMap(getFilteredResults(currentResults), currentCity, false);
+    }
+    renderSidebar(currentResults, currentCity);
+  }
+}
+
+async function syncGeolocationPermission({ silentFetchIfGranted = false } = {}) {
+  try {
+    if (!navigator || !navigator.permissions || typeof navigator.permissions.query !== 'function') {
+      return;
+    }
+    const permStatus = await navigator.permissions.query({ name: 'geolocation' });
+    if (!geoPermissionBound) {
+      geoPermissionBound = true;
+      permStatus.onchange = () => {
+        if (!isExtensionContextValid()) return;
+        if (permStatus.state === 'denied' || (permStatus.state !== 'granted' && !locateMeExplicit)) {
+          if (clearUserLocation()) {
+            refreshLocationViews();
+          }
+        }
+      };
+    }
+
+    if (permStatus.state === 'denied' || (permStatus.state !== 'granted' && !locateMeExplicit)) {
+      if (clearUserLocation()) {
+        refreshLocationViews();
+      }
+      return;
+    }
+
+    if (permStatus.state === 'granted' && silentFetchIfGranted && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (!isExtensionContextValid()) return;
+          userCoords = {
+            lat: pos.coords.latitude,
+            lon: pos.coords.longitude
+          };
+          console.log('[BMS Maps] Silently refreshed granted geolocation for session:', userCoords);
+          refreshLocationViews();
+        },
+        (err) => {
+          if (!isExtensionContextValid()) return;
+          console.log('[BMS Maps] Silent geolocation refresh unavailable:', (err && err.message) || 'denied');
+          if (err && err.code === 1) {
+            clearUserLocation();
+            refreshLocationViews();
+          }
+        },
+        { enableHighAccuracy: false, timeout: 4000, maximumAge: 60000 }
+      );
+    }
+  } catch (e) {}
 }
 
 // Load persistent extension configuration from storage on startup
 function loadExtensionData() {
-  if (chrome.storage && chrome.storage.local) {
-    chrome.storage.local.get(['userCoords', 'persistentGeocodeCache', 'cacheSchemaVersion'], (result) => {
-      if (result.userCoords) {
-        userCoords = result.userCoords;
-        console.log('[BMS Maps] Loaded cached user location:', userCoords);
-      }
+  if (!isExtensionContextValid()) return;
+  try {
+    if (chrome.storage && chrome.storage.local) {
+      chrome.storage.local.get(['userCoords', 'persistentGeocodeCache', 'cacheSchemaVersion'], (result) => {
+        if (!isExtensionContextValid()) return;
+        try {
+          // Never persist old userCoords across browser restarts or when location permission is off
+          if (result && result.userCoords) {
+            chrome.storage.local.remove('userCoords');
+          }
 
       if (result.persistentGeocodeCache) {
+        const now = Date.now();
         const needsSchemaUpgrade = result.cacheSchemaVersion !== CACHE_SCHEMA_VERSION;
         let cacheDirty = needsSchemaUpgrade;
         const knownCityNames = [
@@ -149,6 +393,10 @@ function loadExtensionData() {
             cacheDirty = true;
             continue;
           }
+          if (!Number.isFinite(val.cachedAt) || (now - val.cachedAt > CACHE_TTL_MS)) {
+            cacheDirty = true;
+            continue;
+          }
           const lowerDisplay = (val.displayName || '').toLowerCase();
           const lowerKey = key.toLowerCase();
           const keyParts = lowerKey.split('|');
@@ -156,12 +404,12 @@ function loadExtensionData() {
           const keyCity = keyParts[1] || '';
 
           const hasCityMismatchInKey = knownCityNames.some(c =>
-            c !== keyCity &&
-            !(c === 'delhi' && keyCity.includes('delhi')) &&
+            normalizeCityName(c) !== normalizeCityName(keyCity) &&
             new RegExp(`\\b${c}\\b`).test(keyName)
           );
 
           if (
+            !isCoordValidForCity(val.lat, val.lon, keyCity, 75) ||
             (lowerKey.includes('phoenix') && lowerDisplay.includes('fitness')) ||
             (lowerKey.includes('forum') && !lowerDisplay.includes('forum') && !lowerDisplay.includes('nexus')) ||
             (lowerKey.includes('nexus') && !lowerDisplay.includes('nexus') && !lowerDisplay.includes('forum')) ||
@@ -175,28 +423,30 @@ function loadExtensionData() {
           geocodeCache.set(key, val);
         }
         if (cacheDirty) {
-          savePersistentGeocodeCache();
+          savePersistentGeocodeCache(true);
         }
         console.log('[BMS Maps] Loaded persistent geocode cache of size:', geocodeCache.size);
       } else if (result.cacheSchemaVersion !== CACHE_SCHEMA_VERSION) {
         chrome.storage.local.set({ cacheSchemaVersion: CACHE_SCHEMA_VERSION });
       }
       
-      // Reset stars on startup / browser page reload
-      starredTheaters = new Set();
-      chrome.storage.local.remove('starredTheaters');
-      
-      // Request bridge replay of any venues captured during document_start load
-      try {
-        window.postMessage({ source: 'bms-maps-content', type: 'rescan' }, window.location.origin);
-      } catch (e) {}
+      // Clean up legacy starredTheaters key if present
+          chrome.storage.local.remove('starredTheaters');
 
-      // Inject star buttons next to BMS heart icons on the main page
-      injectStarsOnMainPage();
-    });
-  } else {
-    starredTheaters = new Set();
-    injectStarsOnMainPage();
+          // Silently refresh user location only if geolocation permission is currently granted
+          syncGeolocationPermission({ silentFetchIfGranted: !userCoords });
+      
+          // Request bridge replay of any venues captured during document_start load
+          try {
+            window.postMessage({ source: 'bms-maps-content', type: 'rescan' }, window.location.origin);
+          } catch (e) {}
+        } catch (e) {}
+      });
+    } else {
+      syncGeolocationPermission({ silentFetchIfGranted: !userCoords });
+    }
+  } catch (e) {
+    syncGeolocationPermission({ silentFetchIfGranted: !userCoords });
   }
 }
 
@@ -254,23 +504,7 @@ function scrapeCity() {
     }
   } catch (e) {}
 
-  // 3. Inline JSON script state (cityName / regionName)
-  try {
-    const scripts = document.querySelectorAll('script:not([src])');
-    for (const script of scripts) {
-      const text = script.textContent || '';
-      if (!text.includes('cityName') && !text.includes('regionName')) continue;
-      const jsonMatch = text.match(/"(?:cityName|regionName)"\s*:\s*"([^"]{2,40})"/);
-      if (jsonMatch && jsonMatch[1]) {
-        const jsonCity = jsonMatch[1].trim();
-        if (!nonCityTokens.has(jsonCity.toLowerCase())) {
-          return jsonCity;
-        }
-      }
-    }
-  } catch (e) {}
-
-  // 4. DOM location header selectors
+  // 3. DOM location header selectors
   const citySelectors = [
     '[data-city]',
     '[class*="cityname" i]',
@@ -290,6 +524,24 @@ function scrapeCity() {
           const parsed = text.trim().split(',').pop().trim();
           if (parsed && !nonCityTokens.has(parsed.toLowerCase()) && parsed.length < 35) {
             return parsed;
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 4. Inline JSON script state (only trusted on initial SSR route before SPA navigations)
+  if (window.location.pathname === INITIAL_PAGE_PATHNAME) {
+    try {
+      const scripts = document.querySelectorAll('script:not([src])');
+      for (const script of scripts) {
+        const text = script.textContent || '';
+        if (!text.includes('cityName') && !text.includes('regionName')) continue;
+        const jsonMatch = text.match(/"(?:cityName|regionName)"\s*:\s*"([^"]{2,40})"/);
+        if (jsonMatch && jsonMatch[1]) {
+          const jsonCity = jsonMatch[1].trim();
+          if (!nonCityTokens.has(jsonCity.toLowerCase())) {
+            return jsonCity;
           }
         }
       }
@@ -342,8 +594,9 @@ function isFooterOrSeoElement(el) {
 }
 
 // Check if a text string is a candidate theater name
-function isCandidateTheaterName(text) {
+function isCandidateTheaterName(text, { requireKeyword = true } = {}) {
   if (!text || text.length < 5 || text.length > 80) return false;
+  if (!/[a-zA-Z]{2,}/.test(text)) return false;
   
   // Exclude showtimes (like 09:50 AM or 10:30 PM)
   if (/\b\d{1,2}:\d{2}\s*(AM|PM)\b/i.test(text)) return false;
@@ -351,24 +604,27 @@ function isCandidateTheaterName(text) {
   // Exclude distance (like 3.8 km or 4.1 km)
   if (/\b\d+(\.\d+)?\s*km\b/i.test(text)) return false;
   
-  // Exclude pricing or seat availability
-  if (text.toLowerCase().includes('rs.') || text.toLowerCase().includes('seats') || text.toLowerCase().includes('available')) return false;
+  // Exclude pricing, seat availability, or empty-state UI copy
+  const norm = text.toLowerCase();
+  if (norm.includes('rs.') || norm.includes('seats') || norm.includes('available')) return false;
+  if (/^(fast filling|filling fast|housefull|unable to find\b)/i.test(norm.trim())) return false;
 
   // Exclude SEO directory link patterns (e.g. "PVR Cinemas in Lucknow")
-  const norm = text.toLowerCase();
   if (/\b(cinemas?|theatres?|theaters?|movies?)\s+in\s+/i.test(norm)) return false;
   
-  // Ensure it looks like a theater name (contains venue/chain keywords; exclude generic 'movies'/'imax' noise)
-  const hasKeywords = 
-    norm.includes('pvr') || norm.includes('inox') || norm.includes('cinepolis') || 
-    norm.includes('cinema') || norm.includes('multiplex') || norm.includes('theatre') || 
-    norm.includes('theater') || norm.includes('miniplex') || norm.includes('gopalan') || 
-    norm.includes('miraj') || norm.includes('movietime') || norm.includes('moviemax') || 
-    norm.includes('mukta a2') || norm.includes('rajhans') || norm.includes('city pride') || 
-    norm.includes('bioscope') || norm.includes('prasads') || norm.includes('mayajaal') || 
-    norm.includes('sathyam') || norm.includes('fun cinemas') || norm.includes('carnival');
-    
-  if (!hasKeywords) return false;
+  if (requireKeyword) {
+    // Ensure it looks like a theater name (contains venue/chain keywords; exclude generic 'movies'/'imax' noise)
+    const hasKeywords = 
+      norm.includes('pvr') || norm.includes('inox') || norm.includes('cinepolis') || 
+      norm.includes('cinema') || norm.includes('multiplex') || norm.includes('theatre') || 
+      norm.includes('theater') || norm.includes('miniplex') || norm.includes('gopalan') || 
+      norm.includes('miraj') || norm.includes('movietime') || norm.includes('moviemax') || 
+      norm.includes('mukta a2') || norm.includes('rajhans') || norm.includes('city pride') || 
+      norm.includes('bioscope') || norm.includes('prasads') || norm.includes('mayajaal') || 
+      norm.includes('sathyam') || norm.includes('fun cinemas') || norm.includes('carnival');
+      
+    if (!hasKeywords) return false;
+  }
 
   const clean = cleanTheaterName(text);
   return isValidTheaterName(clean);
@@ -472,9 +728,21 @@ function extractVenueMetadataFromObj(parentObj) {
     }
   }
 
-  if ((lat !== null && lon !== null) || address || venueCode) {
+  let citySlug = '';
+  for (const k of ['venueUrl', 'VenueUrl', 'ctaUrl', 'url', 'Url', 'href', 'link']) {
+    if (typeof parentObj[k] === 'string') {
+      const cm = parentObj[k].match(/\/cinemas\/([^/?#]+)\/[^/?#]+/i);
+      if (cm && cm[1]) {
+        citySlug = cm[1].toLowerCase().trim();
+        break;
+      }
+    }
+  }
+
+  if ((lat !== null && lon !== null) || address || venueCode || citySlug) {
     return {
       ...(venueCode ? { venueCode } : {}),
+      ...(citySlug ? { citySlug } : {}),
       ...(lat !== null && lon !== null ? { lat, lon } : {}),
       ...(address ? { address } : {})
     };
@@ -509,7 +777,7 @@ function hasVenueSiblingProof(parentObj, parentArrayKey = '') {
 }
 
 // Utility: Helper to recursively find valid theater names inside a parsed JSON object
-function findTheatersInJSON(obj, foundSet, key = '', parentObj = null, containerKey = '', depth = 0) {
+function findTheatersInJSON(obj, foundSet, key = '', parentObj = null, containerKey = '', depth = 0, targetCity = '') {
   if (!obj || depth > 14) return;
   
   if (typeof obj === 'string') {
@@ -519,15 +787,19 @@ function findTheatersInJSON(obj, foundSet, key = '', parentObj = null, container
       lowercaseKey.includes('cinemaname') ||
       lowercaseKey.includes('theatername') ||
       lowercaseKey.includes('theatrename') ||
-      (lowercaseKey.includes('venue') && !lowercaseKey.includes('url') && !lowercaseKey.includes('code') && !lowercaseKey.includes('address'));
+      lowercaseKey === 'venue' ||
+      lowercaseKey === 'venuetitle';
     const isVerifiedGenericName = lowercaseKey === 'name' && hasVenueSiblingProof(parentObj, containerKey);
 
     if (isExplicitVenueKey || isVerifiedGenericName) {
       const trimmed = obj.trim();
-      if (isCandidateTheaterName(trimmed)) {
+      if (isCandidateTheaterName(trimmed, { requireKeyword: false })) {
         const clean = cleanTheaterName(trimmed);
-        foundSet.add(clean);
         const meta = extractVenueMetadataFromObj(parentObj);
+        if (meta && meta.citySlug && targetCity && doesVenueSlugConflictWithCity(meta.citySlug, targetCity)) {
+          return;
+        }
+        foundSet.add(clean);
         if (meta) {
           const normKey = clean.toLowerCase().trim();
           const prev = venueMetadataMap.get(normKey) || {};
@@ -540,47 +812,63 @@ function findTheatersInJSON(obj, foundSet, key = '', parentObj = null, container
   
   if (Array.isArray(obj)) {
     for (const item of obj) {
-      findTheatersInJSON(item, foundSet, key, null, key, depth + 1);
+      findTheatersInJSON(item, foundSet, key, null, key, depth + 1, targetCity);
     }
   } else if (typeof obj === 'object') {
     for (const k in obj) {
       if (Object.prototype.hasOwnProperty.call(obj, k)) {
         const lowerK = k.toLowerCase();
         if (JSON_IGNORED_BRANCH_KEYS.has(lowerK)) continue;
-        findTheatersInJSON(obj[k], foundSet, k, obj, containerKey, depth + 1);
+        findTheatersInJSON(obj[k], foundSet, k, obj, containerKey, depth + 1, targetCity);
       }
     }
   }
 }
 
-// Scrape theater names currently listed on the page by finding active leaf name elements and searching JSON scripts
-function scrapeTheaters() {
-  const theaters = new Set();
+let initialPageCity = '';
+try {
+  initialPageCity = normalizeCityName(scrapeCity());
+} catch (e) {}
 
-  // 1. Scrape from script tags (JSON payload) to find virtualized/hidden theaters
-  try {
-    const scripts = document.querySelectorAll('script');
-    scripts.forEach(script => {
-      // Skip external scripts
-      if (script.src) return;
-      
-      const text = script.textContent || '';
-      if (!text) return;
-      
-      // Look for indicators of theater lists/initial states
-      if (text.includes('venue') || text.includes('showDetail') || text.includes('__INITIAL_STATE__') || text.includes('__NEXT_DATA__')) {
-        const jsonObjects = extractJSONFromScript(text);
-        jsonObjects.forEach(obj => {
-          findTheatersInJSON(obj, theaters);
+// Scrape theater names currently listed on the page (ignores stale SSR script JSON after SPA route/city switches)
+function scrapeTheaters(cityOverride = '') {
+  const theaters = new Set();
+  const targetCity = normalizeCityName(cityOverride || currentCity || scrapeCity());
+  const canUseInitialSsrScripts =
+    window.location.pathname === INITIAL_PAGE_PATHNAME &&
+    (!initialPageCity || !targetCity || initialPageCity === targetCity);
+
+  // 1. Scrape from SSR script tags ONLY on initial route & matching city (memoized to avoid re-parsing MB JSON)
+  if (canUseInitialSsrScripts) {
+    const ssrMemoKey = `${INITIAL_PAGE_PATHNAME}|${targetCity}`;
+    if (cachedSsrKey === ssrMemoKey && Array.isArray(cachedSsrTheaters)) {
+      cachedSsrTheaters.forEach(t => theaters.add(t));
+    } else {
+      try {
+        const ssrFound = new Set();
+        const scripts = document.querySelectorAll('script');
+        scripts.forEach(script => {
+          if (script.src) return;
+          const text = script.textContent || '';
+          if (!text) return;
+          if (text.includes('venue') || text.includes('showDetail') || text.includes('__INITIAL_STATE__') || text.includes('__NEXT_DATA__')) {
+            const jsonObjects = extractJSONFromScript(text);
+            jsonObjects.forEach(obj => {
+              findTheatersInJSON(obj, ssrFound, '', null, '', 0, targetCity);
+            });
+          }
         });
+        cachedSsrKey = ssrMemoKey;
+        cachedSsrTheaters = Array.from(ssrFound);
+        cachedSsrTheaters.forEach(t => theaters.add(t));
+        console.log('[BMS Maps] Scraped from JSON script tags:', cachedSsrTheaters);
+      } catch (e) {
+        console.error('[BMS Maps] Error parsing script tags for theaters:', e);
       }
-    });
-    console.log('[BMS Maps] Scraped from JSON script tags:', Array.from(theaters));
-  } catch (e) {
-    console.error('[BMS Maps] Error parsing script tags for theaters:', e);
+    }
   }
 
-  // 2. Fallback/supplement: Scrape from DOM leaf elements
+  // 2. Fallback/supplement: Scrape from DOM leaf elements and single-venue /buytickets/ rows
   try {
     const candidates = document.querySelectorAll('span, a, h4, h5, p, div');
     candidates.forEach(el => {
@@ -598,9 +886,39 @@ function scrapeTheaters() {
         }
       }
     });
+
+    // Row-anchored fallback for standalone/single-screen cinemas without chain keywords
+    const buyticketLinks = document.querySelectorAll('a[href*="/buytickets/"]');
+    const seenRowVcs = new Set();
+    buyticketLinks.forEach(link => {
+      if (link.closest('#bms-map-modal-overlay') || isFooterOrSeoElement(link)) return;
+      const href = link.getAttribute('href') || '';
+      const parsed = parseCinemaBuyticketsUrl(href, true);
+      if (!parsed || seenRowVcs.has(parsed.venueCode)) return;
+      if (targetCity && doesVenueSlugConflictWithCity(parsed.citySlug, targetCity)) return;
+      const rowTitle = findTitleInSingleVenueRow(link, parsed, Array.from(theaters));
+      if (rowTitle) {
+        seenRowVcs.add(parsed.venueCode);
+        theaters.add(rowTitle);
+      }
+    });
   } catch (e) {
     console.error('[BMS Maps] Error in DOM scrapeTheaters:', e);
   }
+
+  // 3. Supplement with live bridge XHR venues from showtimes payloads for the active city
+  try {
+    for (const [, meta] of venueMetadataMap.entries()) {
+      if (!meta || !meta.fromBridge || !meta.inShowtimesList || !meta.rawName) continue;
+      if (targetCity && meta.citySlug && doesVenueSlugConflictWithCity(meta.citySlug, targetCity)) continue;
+      if (targetCity && Number.isFinite(meta.lat) && Number.isFinite(meta.lon) && !isCoordValidForCity(meta.lat, meta.lon, targetCity, 75)) {
+        continue;
+      }
+      if (isValidTheaterName(meta.rawName)) {
+        theaters.add(meta.rawName);
+      }
+    }
+  } catch (e) {}
 
   return Array.from(theaters);
 }
@@ -609,14 +927,68 @@ function scrapeTheaters() {
 function parseCinemaBuyticketsUrl(rawUrl, requireBuytickets = false) {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
   const pattern = requireBuytickets
-    ? /\/cinemas\/[^/]+\/([^/?#]+)\/buytickets\/([A-Za-z0-9]{2,12})(?:\/|\?|#|$)/i
-    : /\/cinemas\/[^/]+\/([^/?#]+)\/(?:buytickets\/)?([A-Za-z0-9]{2,12})(?:\/|\?|#|$)/i;
+    ? /\/cinemas\/([^/]+)\/([^/?#]+)\/buytickets\/([A-Za-z0-9]{2,12})(?:\/|\?|#|$)/i
+    : /\/cinemas\/([^/]+)\/([^/?#]+)\/(?:buytickets\/)?([A-Za-z0-9]{2,12})(?:\/|\?|#|$)/i;
   const match = rawUrl.match(pattern);
   if (!match) return null;
   return {
-    slug: match[1].toLowerCase(),
-    venueCode: match[2].toUpperCase()
+    citySlug: match[1].toLowerCase(),
+    slug: match[2].toLowerCase(),
+    venueCode: match[3].toUpperCase()
   };
+}
+
+// Climbs from a single-venue /buytickets/ link within its tightest row container to find a theater title
+function findTitleInSingleVenueRow(link, parsed, knownList = []) {
+  if (!link || !parsed) return '';
+  const slugTokens = (parsed.slug || '')
+    .split(/[^a-z0-9]+/)
+    .filter(t => t.length >= 2 && !['the', 'and', 'cinema', 'cinemas', 'theatre', 'theater', 'mall', 'ac'].includes(t));
+
+  let container = link;
+  for (let d = 0; d < 6 && container; d++) {
+    if (container.tagName === 'BODY' || isFooterOrSeoElement(container)) break;
+    if (container.querySelector && container.querySelector('h1')) break;
+
+    const rowLinks = container.querySelectorAll ? container.querySelectorAll('a[href*="/buytickets/"]') : [];
+    const rowVcs = new Set();
+    rowLinks.forEach(rl => {
+      const p = parseCinemaBuyticketsUrl(rl.getAttribute('href') || '', true);
+      if (p) rowVcs.add(p.venueCode);
+    });
+    if (rowVcs.size > 1) break;
+
+    const leafNodes = (d === 0 && (!container.children || container.children.length === 0))
+      ? [container]
+      : Array.from(container.querySelectorAll ? container.querySelectorAll('span, a, h4, h5, p, div') : []);
+
+    let bestCandidate = '';
+    let bestScore = -1;
+    for (const tn of leafNodes) {
+      if (tn !== container && tn.children && tn.children.length > 0) continue;
+      const rawTxt = (tn.textContent || tn.innerText || '').trim();
+      if (!isCandidateTheaterName(rawTxt, { requireKeyword: false })) continue;
+      const clean = cleanTheaterName(rawTxt);
+      const norm = clean.toLowerCase().trim();
+      const known = knownList.find(k => k.toLowerCase().trim() === norm);
+      if (!known && !isValidTheaterName(clean)) continue;
+
+      const resolved = known || clean;
+      if (known) return resolved;
+
+      const normTokens = new Set(norm.split(/[^a-z0-9]+/).filter(Boolean));
+      let overlap = 0;
+      slugTokens.forEach(tok => { if (normTokens.has(tok)) overlap++; });
+      const score = overlap * 10 + (tn.matches && tn.matches('h4, h5, a') ? 1 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestCandidate = resolved;
+      }
+    }
+    if (bestCandidate) return bestCandidate;
+    container = container.parentElement;
+  }
+  return '';
 }
 
 // Validates a BookMyShow cinema URL before placing in DOM links or navigating
@@ -661,8 +1033,9 @@ function scrapeVenueCodesFromDom(theaters) {
     assignCode(knownList[0], pathInfo.venueCode, window.location.href);
   }
 
+  const activeCity = currentCity || scrapeCity() || '';
   const cityStopWords = new Set(
-    (currentCity || scrapeCity() || '')
+    activeCity
       .toLowerCase()
       .split(/[^a-z0-9]+/)
       .filter(Boolean)
@@ -717,6 +1090,7 @@ function scrapeVenueCodesFromDom(theaters) {
       const href = link.getAttribute('href') || '';
       const parsed = parseCinemaBuyticketsUrl(href, true);
       if (!parsed || seenVc.has(parsed.venueCode)) continue;
+      if (activeCity && doesVenueSlugConflictWithCity(parsed.citySlug, activeCity)) continue;
 
       let matchedName = '';
       const altLabel = (link.getAttribute('alt') || link.getAttribute('aria-label') || '').trim();
@@ -726,32 +1100,7 @@ function scrapeVenueCodesFromDom(theaters) {
 
       // Row-scoped DOM climb (logo link and title span are siblings inside the row container)
       if (!matchedName) {
-        let container = link;
-        for (let d = 0; d < 6 && container; d++) {
-          const rowLinks = container.querySelectorAll ? container.querySelectorAll('a[href*="/buytickets/"]') : [];
-          const rowVcs = new Set();
-          rowLinks.forEach(rl => {
-            const p = parseCinemaBuyticketsUrl(rl.getAttribute('href') || '', true);
-            if (p) rowVcs.add(p.venueCode);
-          });
-          if (rowVcs.size > 1) break;
-
-          const textNodes = container.querySelectorAll ? container.querySelectorAll('span, a, h4, h5, p, div') : [];
-          for (const tn of textNodes) {
-            if (tn.children && tn.children.length > 0) continue;
-            const rawTxt = (tn.textContent || tn.innerText || '').trim();
-            if (!isCandidateTheaterName(rawTxt)) continue;
-            const clean = cleanTheaterName(rawTxt);
-            const norm = clean.toLowerCase().trim();
-            const found = knownList.find(k => k.toLowerCase().trim() === norm);
-            if (found || isValidTheaterName(clean)) {
-              matchedName = found || clean;
-              break;
-            }
-          }
-          if (matchedName) break;
-          container = container.parentElement;
-        }
+        matchedName = findTitleInSingleVenueRow(link, parsed, knownList);
       }
 
       if (!matchedName) {
@@ -771,6 +1120,7 @@ function scrapeVenueCodesFromDom(theaters) {
       const href = link.getAttribute('href') || '';
       const parsed = parseCinemaBuyticketsUrl(href, false);
       if (!parsed || seenVc.has(parsed.venueCode)) continue;
+      if (activeCity && doesVenueSlugConflictWithCity(parsed.citySlug, activeCity)) continue;
 
       const labelText = (link.textContent || link.getAttribute('alt') || link.getAttribute('aria-label') || '').trim();
       const matchedName = matchKnownByNameOrSlug(labelText, parsed.slug);
@@ -819,9 +1169,25 @@ function fetchBmsShowcaseVenue(venueCode) {
 }
 
 // Ingests venue metadata captured passively by MAIN-world page_bridge.js
-function ingestBridgeVenues(venues) {
+function ingestBridgeVenues(venues, opts = {}) {
   if (!Array.isArray(venues)) return;
-  const knownCity = (currentCity || scrapeCity() || '').toLowerCase().trim();
+  const knownCity = (scrapeCity() || currentCity || '').toLowerCase().trim();
+  const batchCity = typeof opts.batchCity === 'string' ? opts.batchCity.toLowerCase().trim() : '';
+  if (batchCity && knownCity && doesVenueSlugConflictWithCity(batchCity, knownCity)) {
+    return;
+  }
+
+  const isListBatch = opts.isList !== false;
+  const batchDate = typeof opts.batchDate === 'string' ? opts.batchDate : '';
+
+  if (opts.replace && isListBatch) {
+    for (const [k, meta] of venueMetadataMap.entries()) {
+      if (meta && meta.fromBridge && meta.inShowtimesList) {
+        venueMetadataMap.delete(k);
+      }
+    }
+  }
+
   let updatedActiveMap = false;
 
   venues.forEach(item => {
@@ -831,27 +1197,43 @@ function ingestBridgeVenues(venues) {
     if (!clean || !isValidTheaterName(clean)) return;
 
     const normKey = clean.toLowerCase().trim();
-    const matchesKnown = isCandidateTheaterName(rawName) ||
+    const matchesKnown = isCandidateTheaterName(rawName, { requireKeyword: false }) ||
       currentResults.some(r => r.name.toLowerCase().trim() === normKey);
     if (!matchesKnown) return;
 
-    const safeLat = Number.isFinite(item.lat) && item.lat >= 6 && item.lat <= 38 ? item.lat : null;
-    const safeLon = Number.isFinite(item.lon) && item.lon >= 68 && item.lon <= 98 ? item.lon : null;
+    if (typeof item.citySlug === 'string' && knownCity && doesVenueSlugConflictWithCity(item.citySlug, knownCity)) {
+      return;
+    }
+
+    const rawLat = Number.isFinite(item.lat) && item.lat >= 6 && item.lat <= 38 ? item.lat : null;
+    const rawLon = Number.isFinite(item.lon) && item.lon >= 68 && item.lon <= 98 ? item.lon : null;
+    const coordsInCity = rawLat !== null && rawLon !== null && (!knownCity || isCoordValidForCity(rawLat, rawLon, knownCity, 75));
+    const safeLat = coordsInCity ? rawLat : null;
+    const safeLon = coordsInCity ? rawLon : null;
     const rawCode = typeof item.venueCode === 'string' ? item.venueCode.trim().toUpperCase() : '';
     const safeCode = /^[A-Z0-9_-]{2,12}$/.test(rawCode) ? rawCode : '';
     const safeAddress = typeof item.address === 'string' ? item.address.trim().slice(0, 300) : '';
 
     const prev = venueMetadataMap.get(normKey) || {};
+    const safeCitySlug = typeof item.citySlug === 'string' ? item.citySlug.toLowerCase().trim() : '';
+    const effectiveBatchCity = batchCity || (typeof item.batchCity === 'string' ? item.batchCity.toLowerCase().trim() : '');
+    const effectiveBatchDate = batchDate || (typeof item.batchDate === 'string' ? item.batchDate : '') || prev.batchDate || '';
     const nextMeta = {
       ...prev,
+      rawName: clean,
+      fromBridge: true,
+      inShowtimesList: Boolean(isListBatch || prev.inShowtimesList),
       ...(safeCode ? { venueCode: safeCode } : {}),
+      ...(safeCitySlug ? { citySlug: safeCitySlug } : {}),
+      ...(effectiveBatchCity ? { batchCity: effectiveBatchCity } : {}),
+      ...(effectiveBatchDate ? { batchDate: effectiveBatchDate } : {}),
       ...(safeAddress ? { address: safeAddress } : {}),
       ...(safeLat !== null && safeLon !== null ? { lat: safeLat, lon: safeLon } : {})
     };
     venueMetadataMap.set(normKey, nextMeta);
 
     // If exact BookMyShow coordinates arrived automatically, store and upgrade active markers
-    if (knownCity && typeof nextMeta.lat === 'number' && typeof nextMeta.lon === 'number') {
+    if (knownCity && typeof nextMeta.lat === 'number' && typeof nextMeta.lon === 'number' && isCoordValidForCity(nextMeta.lat, nextMeta.lon, knownCity, 75)) {
       const cacheKey = `${normKey}|${knownCity}`;
       const existingCache = geocodeCache.get(cacheKey);
       if (!existingCache || !existingCache.success || existingCache.approximate || !existingCache.fromBms) {
@@ -862,7 +1244,8 @@ function ingestBridgeVenues(venues) {
           displayName: nextMeta.address || (existingCache && existingCache.displayName) || `${currentCity || 'India'}`,
           success: true,
           approximate: false,
-          fromBms: true
+          fromBms: true,
+          cachedAt: Date.now()
         };
         geocodeCache.set(cacheKey, upgraded);
         savePersistentGeocodeCache();
@@ -892,7 +1275,12 @@ window.addEventListener('message', (event) => {
     return;
   }
   if (event.data.type === 'venues') {
-    ingestBridgeVenues(event.data.venues);
+    ingestBridgeVenues(event.data.venues, {
+      replace: Boolean(event.data.replace),
+      isList: event.data.isList !== false,
+      batchCity: typeof event.data.batchCity === 'string' ? event.data.batchCity : '',
+      batchDate: typeof event.data.batchDate === 'string' ? event.data.batchDate : ''
+    });
   } else if (event.data.type === 'showcase_result' && typeof event.data.requestId === 'string') {
     const entry = pendingShowcaseRequests.get(event.data.requestId);
     if (entry) {
@@ -905,9 +1293,15 @@ window.addEventListener('message', (event) => {
             name: typeof venue.name === 'string' ? venue.name.slice(0, 150) : '',
             lat: venue.lat,
             lon: venue.lon,
-            ...(typeof venue.address === 'string' ? { address: venue.address.slice(0, 300) } : {})
+            ...(typeof venue.address === 'string' ? { address: venue.address.slice(0, 300) } : {}),
+            ...(event.data.rateLimited ? { rateLimited: true } : {})
           }
-        : (venue && typeof venue.address === 'string' ? { address: venue.address.slice(0, 300) } : null);
+        : (event.data.rateLimited || (venue && typeof venue.address === 'string')
+            ? {
+                ...(venue && typeof venue.address === 'string' ? { address: venue.address.slice(0, 300) } : {}),
+                ...(event.data.rateLimited ? { rateLimited: true } : {})
+              }
+            : null);
       entry.resolve(event.data.ok ? validVenue : validVenue);
     }
   }
@@ -1047,7 +1441,7 @@ function scrapeDates() {
 
     const links = document.querySelectorAll('a');
     for (const link of links) {
-      if (link.closest('#bms-map-modal-overlay') || isElementDisabled(link)) {
+      if (link.closest('#bms-map-modal-overlay')) {
         continue;
       }
       
@@ -1064,7 +1458,7 @@ function scrapeDates() {
         }
 
         const match = resolvedPath.match(/\/(\d{8})\/?$/);
-        if (match) {
+        if (match && !isElementDisabled(link)) {
           const dateStr = match[1];
           const y = parseInt(dateStr.substring(0, 4));
           const m = parseInt(dateStr.substring(4, 6)) - 1;
@@ -1269,301 +1663,13 @@ function getTheaterNameElement(theaterName) {
   return null;
 }
 
-// Scan up to 6 parent levels for a native favorite/heart button
-function getNativeFavoriteButtonFromElement(nameEl) {
-  if (!nameEl) return null;
-  try {
-    let parent = nameEl;
-    for (let i = 0; i < 6 && parent; i++) {
-      // Look for buttons, links, div, spans or svgs that match favorite keywords
-      const elements = parent.querySelectorAll('a, button, div, span, svg, i');
-      for (const el of elements) {
-        if (el.closest('#bms-map-modal-overlay')) {
-          continue;
-        }
-
-        const classStr = String(el.getAttribute('class') || '').toLowerCase();
-        const idStr = String(el.id || '').toLowerCase();
-        const ariaStr = String(el.getAttribute('aria-label') || '').toLowerCase();
-        const titleStr = String(el.getAttribute('title') || '').toLowerCase();
-        const textStr = String(el.textContent || '').toLowerCase();
-
-        // Skip info buttons
-        if (
-          classStr.includes('info') || 
-          idStr.includes('info') || 
-          ariaStr.includes('info') || 
-          titleStr.includes('info')
-        ) {
-          continue;
-        }
-
-        // Check for favorite keywords or heart character
-        const isFavorite = 
-          classStr.includes('heart') || classStr.includes('fav') || classStr.includes('shortlist') || 
-          classStr.includes('like') || classStr.includes('wish') || classStr.includes('interest') ||
-          classStr.includes('love') || classStr.includes('save') ||
-          idStr.includes('heart') || idStr.includes('fav') || idStr.includes('shortlist') || 
-          ariaStr.includes('heart') || ariaStr.includes('fav') || ariaStr.includes('shortlist') || 
-          titleStr.includes('heart') || titleStr.includes('fav') || titleStr.includes('shortlist') ||
-          textStr.includes('heart') || textStr.includes('fav') || textStr.includes('shortlist') ||
-          textStr.includes('♡') || textStr.includes('♥');
-
-        if (isFavorite) {
-          // Return the clickable element container (or the element itself)
-          return el.closest('button, a, [role="button"]') || el;
-        }
-      }
-
-      // Check for any SVGs that might represent icons (excluding info)
-      const svgs = parent.querySelectorAll('svg');
-      for (const svg of svgs) {
-        const clickable = svg.closest('button, a, div, span') || svg;
-        const classStr = String(clickable.getAttribute('class') || '').toLowerCase();
-        const idStr = String(clickable.id || '').toLowerCase();
-        const ariaStr = String(clickable.getAttribute('aria-label') || '').toLowerCase();
-        const titleStr = String(clickable.getAttribute('title') || '').toLowerCase();
-        
-        if (
-          classStr.includes('info') || 
-          idStr.includes('info') || 
-          ariaStr.includes('info') || 
-          titleStr.includes('info')
-        ) {
-          continue;
-        }
-
-        const path = svg.querySelector('path');
-        if (path) {
-          const d = path.getAttribute('d') || '';
-          if (d.length > 15) { // typical icon path length
-            return clickable;
-          }
-        }
-      }
-    }
-  } catch (e) {
-    console.error('[BMS Maps] Error scanning for native favorite button:', e);
-  }
-  return null;
-}
-
-// Scan up to 6 parent levels for an info button/icon
-function findInfoButtonInRow(nameEl) {
-  if (!nameEl) return null;
-  try {
-    let parent = nameEl;
-    for (let i = 0; i < 6 && parent; i++) {
-      const elements = parent.querySelectorAll('a, button, div, span, svg, i');
-      for (const el of elements) {
-        if (el.closest('#bms-map-modal-overlay')) {
-          continue;
-        }
-
-        const classStr = String(el.getAttribute('class') || '').toLowerCase();
-        const idStr = String(el.id || '').toLowerCase();
-        const ariaStr = String(el.getAttribute('aria-label') || '').toLowerCase();
-        const titleStr = String(el.getAttribute('title') || '').toLowerCase();
-
-        if (
-          classStr.includes('info') || 
-          idStr.includes('info') || 
-          ariaStr.includes('info') || 
-          titleStr.includes('info')
-        ) {
-          return el.closest('button, a, [role="button"]') || el;
-        }
-      }
-    }
-  } catch (e) {
-    console.error('[BMS Maps] Error scanning for info button:', e);
-  }
-  return null;
-}
-
-// Scrape BookMyShow native favorite buttons (Heart icon) - scoping filtered to main page
-function getNativeFavoriteButton(theaterName) {
-  const nameEl = getTheaterNameElement(theaterName);
-  if (!nameEl) return null;
-  return getNativeFavoriteButtonFromElement(nameEl);
-}
-
-// Detect if the native heart is currently active
-function isNativeFavoriteActive(favButton) {
-  if (!favButton) return false;
-  try {
-    const svg = favButton.querySelector('svg');
-    if (svg) {
-      const fill = svg.getAttribute('fill');
-      if (fill && fill !== 'none' && fill !== 'currentColor' && fill !== '#fff' && fill !== '#ffffff') {
-        return true;
-      }
-      const path = svg.querySelector('path');
-      if (path) {
-        const pathFill = path.getAttribute('fill');
-        if (pathFill && pathFill !== 'none' && pathFill !== 'currentColor' && pathFill !== '#fff' && pathFill !== '#ffffff') {
-          return true;
-        }
-      }
-    }
-    const classStr = String(favButton.getAttribute('class') || '');
-    if (classStr.includes('active') || classStr.includes('selected') || classStr.includes('fav-active')) {
-      return true;
-    }
-  } catch (e) {}
-  return false;
-}
-
-// Injects our custom favorites star next to BookMyShow's native heart icon on the main page
-function injectStarsOnMainPage() {
-  try {
-    const theaters = scrapeTheaters();
-    console.log('[BMS Maps] injectStarsOnMainPage starting. Scraped theaters:', theaters);
-    
-    const existingStarsMap = new Map();
-    document.querySelectorAll('.bms-main-page-star').forEach(star => {
-      const tName = star.getAttribute('data-theater');
-      if (tName) {
-        existingStarsMap.set(tName.toLowerCase().trim(), star);
-      }
-    });
-
-    theaters.forEach(name => {
-      const key = name.toLowerCase().trim();
-      // Check if star is already injected
-      const existingStar = existingStarsMap.get(key);
-      if (existingStar) {
-        // Sync the star color state in case it changed
-        const svg = existingStar.querySelector('svg');
-        if (svg) {
-          const isStarred = starredTheaters.has(key);
-          svg.setAttribute('fill', isStarred ? '#ff9800' : 'none');
-        }
-        return;
-      }
-
-      console.log(`[BMS Maps] Processing star injection for theater: "${name}"`);
-      const nameEl = getTheaterNameElement(name);
-      if (nameEl) {
-        const nativeHeart = getNativeFavoriteButtonFromElement(nameEl);
-        let targetInsertEl = nativeHeart;
-        let insertionSource = 'native heart';
-
-        if (!targetInsertEl) {
-          // Fallback 1: Find info button in the theater row to insert after
-          targetInsertEl = findInfoButtonInRow(nameEl);
-          insertionSource = 'info button';
-        }
-
-        if (!targetInsertEl) {
-          // Fallback 2: Insert directly after theater name element
-          targetInsertEl = nameEl;
-          insertionSource = 'name element';
-        }
-
-        if (targetInsertEl) {
-          const isStarred = starredTheaters.has(key);
-          const starFill = isStarred ? '#ff9800' : 'none';
-
-          const starSpan = document.createElement('span');
-          starSpan.className = 'bms-main-page-star';
-          starSpan.setAttribute('data-theater', name);
-          starSpan.setAttribute('title', 'Favorite this theater (Extension)');
-          starSpan.innerHTML = `
-            <svg class="bms-star-svg" viewBox="0 0 24 24" fill="${starFill}" style="width: 16px; height: 16px; stroke: #ff9800; stroke-width: 2px; transition: all 0.2s;"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
-          `;
-
-          // Insert right next to target element
-          targetInsertEl.insertAdjacentElement('afterend', starSpan);
-          console.log(`[BMS Maps] Successfully injected star for "${name}" after ${insertionSource}. Element:`, targetInsertEl);
-
-          starSpan.addEventListener('click', (e) => {
-            e.stopPropagation();
-            e.preventDefault();
-            toggleStarredState(name);
-          });
-        } else {
-          console.warn(`[BMS Maps] Could not resolve insertion element for theater: "${name}"`);
-        }
-      } else {
-        console.log(`[BMS Maps] Could not find nameEl for theater name: "${name}" (expected if theater row is virtualized/off-screen)`);
-      }
-    });
-  } catch (e) {
-    console.error('[BMS Maps] Error in injectStarsOnMainPage:', e);
-  }
-}
-
-// Toggles the starred status persistently in chrome storage and syncs all UI elements
-function toggleStarredState(theaterName) {
-  const key = theaterName.toLowerCase().trim();
-  const isStarred = starredTheaters.has(key);
-
-  if (isStarred) {
-    starredTheaters.delete(key);
-  } else {
-    starredTheaters.add(key);
-  }
-
-  // Session-only favorites: Do NOT save starredTheaters to local storage.
-  const newFill = !isStarred ? '#ff9800' : 'none';
-
-  // Update main page stars
-  document.querySelectorAll('.bms-main-page-star').forEach(star => {
-    const attr = star.getAttribute('data-theater');
-    if (attr && attr.toLowerCase().trim() === key) {
-      const svg = star.querySelector('svg');
-      if (svg) svg.setAttribute('fill', newFill);
-    }
-  });
-
-  // Update sidebar list star if open
-  document.querySelectorAll('.bms-sidebar-star').forEach(star => {
-    const attr = star.getAttribute('data-theater');
-    if (attr && attr.toLowerCase().trim() === key) {
-      const svg = star.querySelector('svg');
-      if (svg) svg.setAttribute('fill', newFill);
-    }
-  });
-
-  // Update active DOM popup star if open
-  document.querySelectorAll('.bms-popup-star').forEach(star => {
-    const attr = star.getAttribute('data-theater');
-    if (attr && attr.toLowerCase().trim() === key) {
-      const svg = star.querySelector('svg');
-      if (svg) svg.setAttribute('fill', newFill);
-    }
-  });
-
-  // Update Leaflet marker's bound popup template content and re-binds if open
-  const marker = activeMarkers.get(key);
-  if (marker) {
-    const latlng = marker.getLatLng();
-    const rawLat = marker.options.rawLat ?? latlng.lat;
-    const rawLon = marker.options.rawLon ?? latlng.lng;
-    const displayName = marker.options.displayName || 'Location found';
-    marker.setPopupContent(buildMarkerPopupHtml(theaterName, rawLat, rawLon, currentCity, displayName, marker.options.approximate));
-
-    // Re-bind popup click listener immediately if the popup is currently open
-    if (marker.isPopupOpen()) {
-      bindPopupStarHandler(marker, theaterName);
-    }
-  }
-
-  if (filterStarredOnly) {
-    applySidebarFilter();
-  }
-}
-
 // Builds shared Leaflet popup HTML for a theater marker
 function buildMarkerPopupHtml(theaterName, lat, lon, city, displayName, isApproximate = false) {
   const numLat = Number(lat);
   const numLon = Number(lon);
   const hasCoords = Number.isFinite(numLat) && Number.isFinite(numLon);
   const normKey = String(theaterName || '').toLowerCase().trim();
-  const isStarred = starredTheaters.has(normKey);
-  const starFill = isStarred ? '#ff9800' : 'none';
-  const distanceText = userCoords && hasCoords ? getFormattedDistance(numLat, numLon) : '';
+  const distanceText = hasCoords && shouldShowUserLocationForCity(city) ? getFormattedDistance(numLat, numLon) : '';
   const mapsUrl = hasCoords
     ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${numLat},${numLon}`)}`
     : '#';
@@ -1573,12 +1679,7 @@ function buildMarkerPopupHtml(theaterName, lat, lon, city, displayName, isApprox
 
   return `
     <div class="bms-popup-content">
-      <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;">
-        <h4 class="bms-popup-title">${escapeHtml(theaterName)}</h4>
-        <span class="bms-popup-star" data-theater="${escapeHtml(theaterName)}" style="cursor: pointer; display: inline-flex; align-items: center;" title="Favorite this theater">
-          <svg class="bms-star-svg" viewBox="0 0 24 24" fill="${starFill}" style="width: 18px; height: 18px; stroke: #ff9800; stroke-width: 2px; transition: all 0.2s;"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
-        </span>
-      </div>
+      <h4 class="bms-popup-title">${escapeHtml(theaterName)}</h4>
       ${isApproximate ? `<div class="bms-popup-approx">Approximate area (exact pin unavailable)</div>` : ''}
       <div class="bms-popup-details">
         <div class="bms-popup-detail-row">
@@ -1619,20 +1720,11 @@ function jumpToTheaterOnPage(theaterName) {
   }
 }
 
-// Binds favorite star and jump-to-showtimes handlers inside an open Leaflet popup DOM element
-function bindPopupStarHandler(marker, theaterName) {
+// Binds Showtimes jump handler inside an open Leaflet popup DOM element
+function bindPopupActionHandlers(marker, theaterName) {
   const popup = marker.getPopup();
   const container = popup ? popup.getElement() : null;
   if (!container) return;
-  const starIcon = container.querySelector('.bms-popup-star');
-  if (starIcon && (!starIcon.dataset || !starIcon.dataset.bmsBound)) {
-    if (starIcon.dataset) starIcon.dataset.bmsBound = '1';
-    starIcon.addEventListener('click', (e) => {
-      e.stopPropagation();
-      e.preventDefault();
-      toggleStarredState(theaterName);
-    });
-  }
   const jumpBtn = container.querySelector('.bms-popup-jump-btn');
   if (jumpBtn && (!jumpBtn.dataset || !jumpBtn.dataset.bmsBound)) {
     if (jumpBtn.dataset) jumpBtn.dataset.bmsBound = '1';
@@ -1682,12 +1774,18 @@ function fetchUserLocation(onSuccessCallback, onErrorCallback) {
       }
     },
     (error) => {
-      console.warn('[BMS Maps] Geolocation access denied or failed:', error.message);
+      console.log('[BMS Maps] Geolocation unavailable:', (error && error.message) || 'permission denied');
+      let friendlyMsg = 'Location unavailable right now.';
+      if (error && error.code === 1) {
+        friendlyMsg = 'Location access is blocked.';
+      } else if (error && error.code === 3) {
+        friendlyMsg = 'Location request timed out.';
+      }
       if (onErrorCallback) {
-        onErrorCallback(error.message || 'Location access denied');
+        onErrorCallback(friendlyMsg);
       }
     },
-    { enableHighAccuracy: true, timeout: 6000, maximumAge: 300000 }
+    { enableHighAccuracy: false, timeout: 5000, maximumAge: 60000 }
   );
 }
 
@@ -1753,7 +1851,6 @@ function injectModal() {
           <div class="bms-sidebar-header">List of Theaters <span id="bms-sidebar-count" style="font-size: 11px; font-weight: 500; margin-left: 6px;"></span></div>
           <div class="bms-sidebar-filters">
             <input id="bms-sidebar-search" type="search" class="bms-sidebar-search" placeholder="Search mall or area..." />
-            <button id="bms-starred-filter-btn" type="button" class="bms-starred-filter-btn" title="Show only starred theaters">&#9733; Starred</button>
           </div>
           <ul id="bms-sidebar-list" class="bms-sidebar-list"></ul>
         </div>
@@ -1763,18 +1860,11 @@ function injectModal() {
 
   document.body.appendChild(overlay);
 
-  // Bind sidebar search and starred-only filters
+  // Bind sidebar search filter
   const searchInput = overlay.querySelector('#bms-sidebar-search');
-  const starredFilterBtn = overlay.querySelector('#bms-starred-filter-btn');
   if (searchInput) {
     searchInput.addEventListener('input', (e) => {
       sidebarSearchQuery = e.target.value || '';
-      applySidebarFilter();
-    });
-  }
-  if (starredFilterBtn) {
-    starredFilterBtn.addEventListener('click', () => {
-      filterStarredOnly = !filterStarredOnly;
       applySidebarFilter();
     });
   }
@@ -1815,7 +1905,7 @@ function injectModal() {
   reloadBtn.addEventListener('click', () => {
     console.log('[BMS Maps] Manual reload triggered. Clearing cache...');
     geocodeCache.clear();
-    savePersistentGeocodeCache();
+    savePersistentGeocodeCache(true);
     const progressBadge = document.getElementById('bms-header-progress');
     if (progressBadge) {
       progressBadge.style.display = 'inline-block';
@@ -1825,44 +1915,175 @@ function injectModal() {
     handleFabClick();
   });
 
-  // Bind Locate Me button (Only prompts GPS on request, saves locally)
+  // Bind Locate Me button (Only prompts GPS on explicit click; reloads local theaters if city differs)
   const locateBtn = overlay.querySelector('#bms-locate-btn');
   locateBtn.addEventListener('click', () => {
     console.log('[BMS Maps] Locate Me clicked. Requesting coordinates...');
-    fetchUserLocation(
-      () => {
-        if (chrome.storage && chrome.storage.local) {
-          chrome.storage.local.set({ userCoords });
-        }
-
-        plotUserLocation();
-
-        if (map && userCoords) {
-          map.setView([userCoords.lat, userCoords.lon], 13);
-        }
-
-        // Re-render markers (with distances) and re-sort sidebar nearest-first
-        if (currentResults.length > 0 && currentCity) {
-          renderMap(getFilteredResults(currentResults), currentCity, false);
-          renderSidebar(currentResults, currentCity);
-        }
-      },
-      (errMsg) => {
-        const progressBadge = document.getElementById('bms-header-progress');
-        const countBadge = document.getElementById('bms-theater-count');
-        if (progressBadge) {
-          if (countBadge) countBadge.style.display = 'none';
-          progressBadge.style.display = 'inline-block';
-          progressBadge.textContent = `GPS: ${errMsg}`;
-          setTimeout(() => {
-            if (progressBadge.textContent.startsWith('GPS:')) {
+    const showStatusNotice = (msgText, durationMs = 4000, titleText = '') => {
+      const progressBadge = document.getElementById('bms-header-progress');
+      const countBadge = document.getElementById('bms-theater-count');
+      if (statusNoticeTimer) {
+        clearTimeout(statusNoticeTimer);
+        statusNoticeTimer = null;
+      }
+      statusNoticeExpiresAt = durationMs > 0 ? Date.now() + durationMs : Date.now() + 30000;
+      if (progressBadge) {
+        if (countBadge) countBadge.style.display = 'none';
+        progressBadge.style.display = 'inline-block';
+        progressBadge.textContent = msgText;
+        progressBadge.title = titleText || '';
+        if (durationMs > 0) {
+          statusNoticeTimer = setTimeout(() => {
+            statusNoticeTimer = null;
+            statusNoticeExpiresAt = 0;
+            if (progressBadge.textContent === msgText) {
               progressBadge.style.display = 'none';
+              progressBadge.title = '';
               if (countBadge && currentResults.length > 0) {
                 countBadge.style.display = 'inline-block';
               }
             }
-          }, 3000);
+          }, durationMs);
         }
+      }
+    };
+
+    const reloadActiveTheatersFromLocation = () => {
+      clearCurrentMapAndSidebar();
+      handleFabClick();
+      if (map && userCoords) {
+        map.setView([userCoords.lat, userCoords.lon], 13);
+      }
+    };
+
+    fetchUserLocation(
+      async () => {
+        locateMeExplicit = true;
+        // Do not persist userCoords into chrome.storage.local across browser sessions
+        if (isExtensionContextValid()) {
+          try {
+            if (chrome.storage && chrome.storage.local) {
+              chrome.storage.local.remove('userCoords');
+            }
+          } catch (e) {}
+        }
+
+        const pageCity = currentCity || scrapeCity();
+        let gpsCity = '';
+        if (isExtensionContextValid()) {
+          try {
+            if (chrome.runtime && chrome.runtime.sendMessage) {
+              const rev = await new Promise((resolve) => {
+                chrome.runtime.sendMessage(
+                  { action: 'reverseGeocodeCity', lat: userCoords.lat, lon: userCoords.lon },
+                  (resp) => {
+                    try { void chrome.runtime.lastError; } catch (e) {}
+                    resolve(resp);
+                  }
+                );
+              });
+              gpsCity = rev && typeof rev.city === 'string' ? rev.city.trim() : '';
+            }
+          } catch (e) {}
+        }
+
+        // If reverse geocode returned a local suburb/tehsil or failed, map GPS coords to nearest major BMS city
+        if (!gpsCity || !getCityCenterCoords(gpsCity)) {
+          const nearestCity = resolveNearestKnownCity(userCoords.lat, userCoords.lon, 55);
+          if (nearestCity) {
+            gpsCity = nearestCity;
+          }
+        }
+
+        // If user clicked Locate Me while viewing a different city on BMS, attempt switching to their GPS city
+        if (gpsCity && pageCity && normalizeCityName(gpsCity) !== normalizeCityName(pageCity)) {
+          const targetSlug = cityNameToBmsSlug(gpsCity);
+          const candidateUrls = [];
+          const pushCandidatePath = (p) => {
+            if (!p || !p.startsWith('/') || p.startsWith('//')) return;
+            const fullUrl = `${window.location.origin}${p}${window.location.search}${window.location.hash}`;
+            if (!candidateUrls.includes(fullUrl)) candidateUrls.push(fullUrl);
+          };
+
+          const modernCityMatch = window.location.pathname.match(/^\/movies\/([^/]+)(\/.*)$/i);
+          if (targetSlug && modernCityMatch) {
+            const withDate = `/movies/${targetSlug}${modernCityMatch[2]}`;
+            pushCandidatePath(withDate);
+            pushCandidatePath(withDate.replace(/\/\d{8}\/?$/, ''));
+          } else if (targetSlug && /^\/buytickets\//i.test(window.location.pathname)) {
+            const pageCitySlug = cityNameToBmsSlug(pageCity);
+            if (pageCitySlug) {
+              const escapedSlug = pageCitySlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const replaced = window.location.pathname.replace(new RegExp(`-${escapedSlug}(?=/|$)`, 'i'), `-${targetSlug}`);
+              if (replaced !== window.location.pathname) {
+                pushCandidatePath(replaced);
+                pushCandidatePath(replaced.replace(/\/\d{8}\/?$/, ''));
+              }
+            }
+          }
+
+          if (candidateUrls.length > 0) {
+            showStatusNotice(`Switching to ${gpsCity}...`, 0);
+            let navUrl = '';
+            let wafBlocked = false;
+            for (const candUrl of candidateUrls) {
+              try {
+                const probe = await fetch(candUrl, { credentials: 'same-origin' });
+                if (probe && (probe.status === 403 || probe.status === 429)) {
+                  wafBlocked = true;
+                  continue;
+                }
+                const resolvedUrl = probe && probe.url ? probe.url : candUrl;
+                const resolvedParsed = new URL(resolvedUrl);
+                if (resolvedParsed.origin !== window.location.origin) {
+                  continue;
+                }
+                const resolvedPath = resolvedParsed.pathname.toLowerCase();
+                const resolvedCityMatch = resolvedPath.match(/^\/movies\/([^/]+)\//i);
+                const resolvedCity = resolvedCityMatch ? resolvedCityMatch[1] : '';
+                if (
+                  probe &&
+                  probe.ok &&
+                  resolvedPath.includes('/buytickets') &&
+                  (!resolvedCity || !doesVenueSlugConflictWithCity(resolvedCity, gpsCity))
+                ) {
+                  navUrl = resolvedUrl;
+                  break;
+                }
+              } catch (e) {
+                wafBlocked = true;
+              }
+            }
+
+            if (navUrl || wafBlocked) {
+              try {
+                window.sessionStorage.setItem('bmsMapsLocateSwitch', JSON.stringify({
+                  lat: userCoords.lat,
+                  lon: userCoords.lon,
+                  ts: Date.now()
+                }));
+              } catch (e) {}
+              window.location.href = navUrl || candidateUrls[candidateUrls.length - 1];
+              return;
+            }
+          }
+
+          // Movie unavailable in GPS city or BMS stayed on current city: reload active page & surface nearby status
+          reloadActiveTheatersFromLocation();
+          showStatusNotice(`Location: ${gpsCity} (viewing ${pageCity})`, 5000);
+          return;
+        }
+
+        // Same city (or reverse lookup skipped): reload active theater list/count and sort nearest-first
+        reloadActiveTheatersFromLocation();
+      },
+      (errMsg) => {
+        clearUserLocation();
+        refreshLocationViews();
+        const hintTitle = errMsg === 'Location access is blocked.'
+          ? 'Allow Location access from your browser address bar settings, then click Locate Me again.'
+          : '';
+        showStatusNotice(errMsg, 5000, hintTitle);
       }
     );
   });
@@ -1873,12 +2094,15 @@ function injectModal() {
 // Clears all map markers, filters, pending showcase timers, active port, and resets the sidebar state
 function clearCurrentMapAndSidebar() {
   activeGeocodeRunId++;
+  activeModalOpenId++;
   sidebarSearchQuery = '';
-  filterStarredOnly = false;
+  if (statusNoticeTimer) {
+    clearTimeout(statusNoticeTimer);
+    statusNoticeTimer = null;
+  }
+  statusNoticeExpiresAt = 0;
   const searchEl = document.getElementById('bms-sidebar-search');
   if (searchEl) searchEl.value = '';
-  const starredBtn = document.getElementById('bms-starred-filter-btn');
-  if (starredBtn) starredBtn.classList.remove('active');
 
   if (currentGeocodePort) {
     try {
@@ -1907,34 +2131,6 @@ function clearCurrentMapAndSidebar() {
   currentResults = [];
   renderSidebar([], currentCity);
 }
-
-// Default center coordinates by city before markers finish geocoding
-const CITY_DEFAULT_COORDS = {
-  'bengaluru': [12.9716, 77.5946],
-  'bangalore': [12.9716, 77.5946],
-  'lucknow': [26.8467, 80.9462],
-  'mumbai': [19.0760, 72.8777],
-  'navi mumbai': [19.0330, 73.0297],
-  'delhi': [28.6139, 77.2090],
-  'delhi ncr': [28.6139, 77.2090],
-  'new delhi': [28.6139, 77.2090],
-  'noida': [28.5355, 77.3910],
-  'greater noida': [28.4744, 77.5040],
-  'gurugram': [28.4595, 77.0266],
-  'gurgaon': [28.4595, 77.0266],
-  'hyderabad': [17.3850, 78.4867],
-  'chennai': [13.0827, 80.2707],
-  'pune': [18.5204, 73.8567],
-  'kolkata': [22.5726, 88.3639],
-  'ahmedabad': [23.0225, 72.5714],
-  'jaipur': [26.9124, 75.7873],
-  'chandigarh': [30.7333, 76.7794],
-  'kochi': [9.9312, 76.2673],
-  'indore': [22.7196, 75.8577],
-  'surat': [21.1702, 72.8311],
-  'nagpur': [21.1458, 79.0882],
-  'bhopal': [23.2599, 77.4126]
-};
 
 // Creates a keyless OpenStreetMap tile layer with automatic Esri fallback on errors
 function createResilientTileLayer(mapInstance) {
@@ -1983,7 +2179,7 @@ function createResilientTileLayer(mapInstance) {
 
 // Initializes Leaflet map instance (and updates center if already created with no markers)
 function initMap(city) {
-  const defaultCenter = CITY_DEFAULT_COORDS[(city || '').toLowerCase().trim()] || [12.9716, 77.5946];
+  const defaultCenter = getCityCenterCoords(city) || [12.9716, 77.5946];
 
   if (map) {
     if (activeMarkers.size === 0) {
@@ -2020,9 +2216,9 @@ function initMap(city) {
   }, 100);
 }
 
-// Plots user's GPS marker pin on map (replacing any previous user pin)
+// Plots user's GPS marker pin on map (only when location is permitted & relevant to current city or Locate Me clicked)
 function plotUserLocation() {
-  if (!map || !userCoords) return;
+  if (!map) return;
 
   if (userLocationMarker) {
     try {
@@ -2030,6 +2226,8 @@ function plotUserLocation() {
     } catch (e) {}
     userLocationMarker = null;
   }
+
+  if (!shouldShowUserLocationForCity(currentCity)) return;
 
   // Custom user location SVG dot
   const userLocationIcon = L.divIcon({
@@ -2070,8 +2268,13 @@ function renderMap(results, city, shouldFitBounds = true) {
     }
   });
 
-  if (userCoords) {
+  if (shouldShowUserLocationForCity(city)) {
     plotUserLocation();
+  } else if (map && userLocationMarker) {
+    try {
+      map.removeLayer(userLocationMarker);
+    } catch (e) {}
+    userLocationMarker = null;
   }
 
   if (shouldFitBounds) {
@@ -2079,14 +2282,11 @@ function renderMap(results, city, shouldFitBounds = true) {
   }
 }
 
-// Returns results matching active sidebar search and starred filter
+// Returns results matching active sidebar search filter
 function getFilteredResults(results = currentResults) {
   const q = (sidebarSearchQuery || '').trim().toLowerCase();
   return (results || []).filter(r => {
     if (!r || !r.name) return false;
-    if (filterStarredOnly && !starredTheaters.has(r.name.toLowerCase().trim())) {
-      return false;
-    }
     if (q) {
       const nameMatch = r.name.toLowerCase().includes(q);
       const addrMatch = (r.displayName || '').toLowerCase().includes(q);
@@ -2096,12 +2296,8 @@ function getFilteredResults(results = currentResults) {
   });
 }
 
-// Re-renders sidebar list and active map pins to match current filter state
+// Re-renders sidebar list and active map pins to match current search filter
 function applySidebarFilter() {
-  const starredBtn = document.getElementById('bms-starred-filter-btn');
-  if (starredBtn) {
-    starredBtn.classList.toggle('active', filterStarredOnly);
-  }
   const city = currentCity || scrapeCity();
   renderSidebar(currentResults, city);
   if (map) {
@@ -2112,7 +2308,7 @@ function applySidebarFilter() {
 // Plot a single theater marker pin dynamically in real-time
 function plotSingleMarker(r, city) {
   if (!map || !r || !r.success || !Number.isFinite(r.lat) || !Number.isFinite(r.lon)) return;
-  if ((sidebarSearchQuery || filterStarredOnly) && getFilteredResults([r]).length === 0) return;
+  if (sidebarSearchQuery && getFilteredResults([r]).length === 0) return;
 
   const cacheKey = r.name.toLowerCase().trim();
   if (activeMarkers.has(cacheKey)) return; // Already plotted
@@ -2176,7 +2372,7 @@ function plotSingleMarker(r, city) {
 
   // Bind click inside leaflet popup when opened
   marker.on('popupopen', () => {
-    bindPopupStarHandler(marker, r.name);
+    bindPopupActionHandlers(marker, r.name);
   });
 
   activeMarkers.set(cacheKey, marker);
@@ -2227,7 +2423,7 @@ function renderSidebar(results, city) {
   const isLoading = progressBadge && progressBadge.style.display !== 'none' &&
     (progressText.startsWith('Loading') || progressText.startsWith('Syncing') || progressText.startsWith('Reloading'));
 
-  const hasActiveFilter = Boolean((sidebarSearchQuery || '').trim() || filterStarredOnly);
+  const hasActiveFilter = Boolean((sidebarSearchQuery || '').trim());
   const filteredResults = hasActiveFilter ? getFilteredResults(results) : (results || []);
 
   if (sidebarCount) {
@@ -2270,9 +2466,11 @@ function renderSidebar(results, city) {
     return;
   }
 
-  // Sort filtered results based on GPS availability: distance sorting (if enabled) vs alphabetical sorting
+  const showDistances = shouldShowUserLocationForCity(city);
+
+  // Sort filtered results based on GPS availability: distance sorting (if active for city) vs alphabetical sorting
   const sortedResults = [...filteredResults].sort((a, b) => {
-    if (userCoords) {
+    if (showDistances) {
       if (a.success && b.success) {
         const distA = getHaversineDistance(userCoords.lat, userCoords.lon, a.lat, a.lon);
         const distB = getHaversineDistance(userCoords.lat, userCoords.lon, b.lat, b.lon);
@@ -2292,22 +2490,13 @@ function renderSidebar(results, city) {
     li.setAttribute('data-theater', r.name);
 
     const statusClass = r.success ? (r.approximate ? 'approx' : 'success') : 'fail';
-    const distanceText = r.success && userCoords ? getFormattedDistance(r.lat, r.lon) : '';
-
-    // Check favorite status inside extension storage (Main page heart is untouched)
-    const isStarred = starredTheaters.has(r.name.toLowerCase().trim());
-    const starFill = isStarred ? '#ff9800' : 'none';
+    const distanceText = r.success && showDistances ? getFormattedDistance(r.lat, r.lon) : '';
 
     li.innerHTML = `
       <div class="bms-item-status ${statusClass}"></div>
       <div class="bms-item-details">
         <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;">
-          <h5 class="bms-item-name" style="display: flex; align-items: center; gap: 6px; margin: 0;">
-            ${escapeHtml(r.name)}
-            <span class="bms-sidebar-star" data-theater="${escapeHtml(r.name)}" style="cursor: pointer; display: inline-flex; align-items: center;" title="Favorite this theater">
-              <svg class="bms-star-svg" viewBox="0 0 24 24" fill="${starFill}" style="width: 15px; height: 15px; stroke: #ff9800; stroke-width: 2px; transition: all 0.2s;"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
-            </span>
-          </h5>
+          <h5 class="bms-item-name" style="margin: 0;">${escapeHtml(r.name)}</h5>
           ${distanceText ? `
             <span class="bms-item-distance" title="Distance from your location">
               <svg viewBox="0 0 24 24"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/></svg>
@@ -2332,17 +2521,6 @@ function renderSidebar(results, city) {
       li.style.opacity = '0.6';
     }
 
-    // Bind favorite star toggler (clicks native BMS button in background)
-    const starIcon = li.querySelector('.bms-sidebar-star');
-    if (starIcon) {
-      starIcon.addEventListener('click', (e) => {
-        e.stopPropagation(); // Prevent panning map
-        e.preventDefault();
-        
-        toggleStarredState(r.name);
-      });
-    }
-
     sidebarList.appendChild(li);
   });
 }
@@ -2353,9 +2531,9 @@ async function triggerGeocoding(theaters, city) {
   const progressBadge = document.getElementById('bms-header-progress');
   const countBadge = document.getElementById('bms-theater-count');
 
-  if (countBadge) countBadge.style.display = 'none'; // Hide count while loading
+  if (countBadge && Date.now() >= statusNoticeExpiresAt) countBadge.style.display = 'none'; // Hide count while loading
 
-  if (progressBadge) {
+  if (progressBadge && Date.now() >= statusNoticeExpiresAt) {
     progressBadge.style.display = 'inline-block';
     progressBadge.textContent = `Loading (0/${theaters.length}) Theatres...`;
   }
@@ -2370,16 +2548,8 @@ async function triggerGeocoding(theaters, city) {
   });
   activeMarkers.clear();
 
-  // Ask MAIN-world bridge to replay captured XHR/JSON venues and wait briefly if any theater lacks venueCode
+  // Extract venue codes from DOM anchors
   scrapeVenueCodesFromDom(theaters);
-  if (theaters.some(t => !venueMetadataMap.get(t.toLowerCase().trim())?.venueCode)) {
-    try {
-      window.postMessage({ source: 'bms-maps-content', type: 'rescan' }, window.location.origin);
-    } catch (e) {}
-    await new Promise(resolve => setTimeout(resolve, 80));
-    if (runId !== activeGeocodeRunId) return;
-    scrapeVenueCodesFromDom(theaters);
-  }
 
   const results = [];
   const showcaseQueue = [];
@@ -2397,13 +2567,18 @@ async function triggerGeocoding(theaters, city) {
   };
 
   // 1. Separate instant BMS JSON / exact cache hits from BMS Showcase lookups and geocoder fallbacks
+  const now = Date.now();
   theaters.forEach(name => {
     const normName = name.toLowerCase().trim();
     const cacheKey = `${normName}|${city.toLowerCase().trim()}`;
-    const cached = geocodeCache.get(cacheKey);
+    let cached = geocodeCache.get(cacheKey);
+    if (cached && (!isCoordValidForCity(cached.lat, cached.lon, city, 75) || (Number.isFinite(cached.cachedAt) && (now - cached.cachedAt > CACHE_TTL_MS)))) {
+      geocodeCache.delete(cacheKey);
+      cached = null;
+    }
     const meta = venueMetadataMap.get(normName);
 
-    if (meta && typeof meta.lat === 'number' && typeof meta.lon === 'number') {
+    if (meta && typeof meta.lat === 'number' && typeof meta.lon === 'number' && isCoordValidForCity(meta.lat, meta.lon, city, 75)) {
       const directResult = {
         name,
         lat: meta.lat,
@@ -2411,16 +2586,17 @@ async function triggerGeocoding(theaters, city) {
         displayName: meta.address || (cached && cached.displayName) || `${city}, India`,
         success: true,
         approximate: false,
-        fromBms: true
+        fromBms: true,
+        cachedAt: Date.now()
       };
       geocodeCache.set(cacheKey, directResult);
       savePersistentGeocodeCache();
       results.push(directResult);
       plotSingleMarker(directResult, city);
-    } else if (cached && cached.success && !cached.approximate && (cached.fromBms || !(meta && meta.venueCode))) {
+    } else if (cached && cached.success && (!cached.approximate || !(meta && meta.venueCode && Date.now() >= showcaseBlockedUntil))) {
       results.push(cached);
       plotSingleMarker(cached, city);
-    } else if (meta && meta.venueCode) {
+    } else if (meta && meta.venueCode && Date.now() >= showcaseBlockedUntil) {
       showcaseQueue.push({ name, venueCode: meta.venueCode });
     } else {
       if (meta && meta.address) {
@@ -2438,10 +2614,12 @@ async function triggerGeocoding(theaters, city) {
 
   const finishGeocoding = () => {
     if (runId !== activeGeocodeRunId) return;
-    if (progressBadge) progressBadge.style.display = 'none';
-    if (countBadge) {
-      countBadge.style.display = 'inline-block';
-      countBadge.textContent = `${currentResults.length} Theaters`;
+    if (Date.now() >= statusNoticeExpiresAt) {
+      if (progressBadge) progressBadge.style.display = 'none';
+      if (countBadge) {
+        countBadge.style.display = 'inline-block';
+        countBadge.textContent = `${currentResults.length} Theaters`;
+      }
     }
     renderSidebar(currentResults, city);
     fitMapBounds();
@@ -2453,13 +2631,13 @@ async function triggerGeocoding(theaters, city) {
     return;
   }
 
-  // 2. Automatically query BookMyShow's same-origin Cinema Showcase endpoint for captured venueCodes
+  // 2. Automatically query BookMyShow's same-origin Cinema Showcase endpoint (politely throttled + 403/429 circuit breaker)
   if (showcaseQueue.length > 0) {
     console.log(`[BMS Maps] Fetching exact BMS Showcase coordinates for ${showcaseQueue.length} venues...`);
     for (let i = 0; i < showcaseQueue.length; i++) {
       if (runId !== activeGeocodeRunId) return;
       const { name, venueCode } = showcaseQueue[i];
-      if (progressBadge) {
+      if (progressBadge && Date.now() >= statusNoticeExpiresAt) {
         const shortName = name.split(',')[0].trim();
         progressBadge.textContent = `Loading (${currentResults.length + 1}/${theaters.length}): ${shortName}`;
       }
@@ -2467,7 +2645,19 @@ async function triggerGeocoding(theaters, city) {
       const showcaseVenue = await fetchBmsShowcaseVenue(venueCode);
       if (runId !== activeGeocodeRunId) return;
 
-      if (showcaseVenue && typeof showcaseVenue.lat === 'number' && typeof showcaseVenue.lon === 'number') {
+      if (showcaseVenue && showcaseVenue.rateLimited) {
+        console.log('[BMS Maps] BookMyShow showcase rate limit encountered; switching remaining venues to client-side geocoder.');
+        showcaseBlockedUntil = Date.now() + 120000;
+        for (let j = i; j < showcaseQueue.length; j++) {
+          const remName = showcaseQueue[j].name;
+          const remMeta = venueMetadataMap.get(remName.toLowerCase().trim());
+          if (remMeta && remMeta.address) addressHints[remName] = remMeta.address;
+          geocodeQueue.push(remName);
+        }
+        break;
+      }
+
+      if (showcaseVenue && typeof showcaseVenue.lat === 'number' && typeof showcaseVenue.lon === 'number' && isCoordValidForCity(showcaseVenue.lat, showcaseVenue.lon, city, 75)) {
         const normName = name.toLowerCase().trim();
         const prevMeta = venueMetadataMap.get(normName) || {};
         venueMetadataMap.set(normName, {
@@ -2485,15 +2675,18 @@ async function triggerGeocoding(theaters, city) {
           displayName: showcaseVenue.address || `${city}, India`,
           success: true,
           approximate: false,
-          fromBms: true
+          fromBms: true,
+          cachedAt: Date.now()
         };
         const cacheKey = `${normName}|${city.toLowerCase().trim()}`;
         geocodeCache.set(cacheKey, exactRes);
         savePersistentGeocodeCache();
         upsertResult(exactRes);
         plotSingleMarker(exactRes, city);
-        fitMapBounds();
-        renderSidebar(currentResults, city);
+        if ((i + 1) % 4 === 0 || i === showcaseQueue.length - 1) {
+          fitMapBounds();
+          renderSidebar(currentResults, city);
+        }
       } else {
         if (showcaseVenue && showcaseVenue.address) {
           addressHints[name] = showcaseVenue.address;
@@ -2502,7 +2695,8 @@ async function triggerGeocoding(theaters, city) {
       }
 
       if (i < showcaseQueue.length - 1) {
-        await new Promise(resolve => setTimeout(resolve, 120));
+        const politeDelay = 320 + Math.floor(Math.random() * 160);
+        await new Promise(resolve => setTimeout(resolve, politeDelay));
       }
     }
   }
@@ -2519,6 +2713,14 @@ async function triggerGeocoding(theaters, city) {
   console.log(`[BMS Maps] Background geocoder check: ${baseDoneCount} ready, ${geocodeQueue.length} requested.`);
 
   let fallbackNeeded = false;
+  if (!isExtensionContextValid()) {
+    if (progressBadge) {
+      progressBadge.style.display = 'inline-block';
+      progressBadge.textContent = 'Extension updated — refresh page.';
+    }
+    renderSidebar(currentResults, city);
+    return;
+  }
   try {
     if (currentGeocodePort) {
       try {
@@ -2539,7 +2741,7 @@ async function triggerGeocoding(theaters, city) {
       if (runId !== activeGeocodeRunId) return;
 
       if (msg.action === 'progress') {
-        if (progressBadge) {
+        if (progressBadge && Date.now() >= statusNoticeExpiresAt) {
           const shortName = msg.theater ? msg.theater.split(',')[0].trim() : '';
           const totalDone = Math.min(theaters.length, baseDoneCount + msg.current);
           progressBadge.textContent = msg.status === 'fetching' && shortName
@@ -2548,16 +2750,19 @@ async function triggerGeocoding(theaters, city) {
         }
 
         if (msg.status === 'done' && msg.result) {
+          const safeRes = (msg.result.success && !isCoordValidForCity(msg.result.lat, msg.result.lon, city, 75))
+            ? { name: msg.theater, success: false }
+            : { ...msg.result, ...(msg.result.success ? { cachedAt: Date.now() } : {}) };
           const cacheKey = `${msg.theater.toLowerCase().trim()}|${city.toLowerCase().trim()}`;
-          geocodeCache.set(cacheKey, msg.result);
-          if (msg.result.success && !msg.result.approximate) {
+          geocodeCache.set(cacheKey, safeRes);
+          if (safeRes.success && !safeRes.approximate) {
             savePersistentGeocodeCache();
           }
 
-          upsertResult(msg.result);
+          upsertResult(safeRes);
 
-          if (msg.result.success) {
-            plotSingleMarker(msg.result, city);
+          if (safeRes.success) {
+            plotSingleMarker(safeRes, city);
             fitMapBounds();
           }
 
@@ -2609,7 +2814,7 @@ async function fallbackGeocode(missingTheaters, city, runId = activeGeocodeRunId
     }
     if (runId !== activeGeocodeRunId) return;
 
-    if (progressBadge) {
+    if (progressBadge && Date.now() >= statusNoticeExpiresAt) {
       const shortName = theater.split(',')[0].trim();
       progressBadge.textContent = `Loading (${Math.min(totalExpected, currentResults.length + 1)}/${totalExpected}): ${shortName}`;
     }
@@ -2617,13 +2822,20 @@ async function fallbackGeocode(missingTheaters, city, runId = activeGeocodeRunId
     const meta = venueMetadataMap.get(theater.toLowerCase().trim());
 
     const result = await new Promise((resolve) => {
+      if (!isExtensionContextValid() || !chrome.runtime || !chrome.runtime.sendMessage) {
+        resolve(null);
+        return;
+      }
       try {
         chrome.runtime.sendMessage({
           action: 'geocodeSingleTheater',
           theater: theater,
           city: city,
           addressHint: (meta && meta.address) || ''
-        }, resolve);
+        }, (resp) => {
+          try { void chrome.runtime.lastError; } catch (e) {}
+          resolve(resp);
+        });
       } catch (e) {
         resolve(null);
       }
@@ -2631,7 +2843,10 @@ async function fallbackGeocode(missingTheaters, city, runId = activeGeocodeRunId
 
     if (runId !== activeGeocodeRunId) return;
 
-    const res = result || { name: theater, success: false };
+    const rawRes = result || { name: theater, success: false };
+    const res = (rawRes.success && !isCoordValidForCity(rawRes.lat, rawRes.lon, city, 75))
+      ? { name: theater, success: false }
+      : { ...rawRes, ...(rawRes.success ? { cachedAt: Date.now() } : {}) };
     const cacheKey = `${theater.toLowerCase().trim()}|${city.toLowerCase().trim()}`;
     geocodeCache.set(cacheKey, res);
     if (res.success && !res.approximate) {
@@ -2654,36 +2869,58 @@ async function fallbackGeocode(missingTheaters, city, runId = activeGeocodeRunId
   }
 
   if (runId !== activeGeocodeRunId) return;
-  if (progressBadge) progressBadge.style.display = 'none';
-  if (countBadge) {
-    countBadge.style.display = 'inline-block';
-    countBadge.textContent = `${currentResults.length} Theaters`;
+  if (Date.now() >= statusNoticeExpiresAt) {
+    if (progressBadge) progressBadge.style.display = 'none';
+    if (countBadge) {
+      countBadge.style.display = 'inline-block';
+      countBadge.textContent = `${currentResults.length} Theaters`;
+    }
   }
   console.log('[BMS Maps] Fallback geocoding completed.');
 }
 
 // Handles FAB button click
-function handleFabClick() {
+async function handleFabClick() {
+  const openId = ++activeModalOpenId;
   const overlay = injectModal();
   overlay.classList.add('active');
 
   const cityBadge = overlay.querySelector('#bms-city-badge');
   const theaterCountBadge = overlay.querySelector('#bms-theater-count');
 
-  const theaters = scrapeTheaters();
-  theaterCountBadge.textContent = `${theaters.length} Theaters`;
+  const city = scrapeCity();
+  const prevCityNorm = normalizeCityName(lastScrapedCity || currentCity);
+  const nextCityNorm = normalizeCityName(city);
+  if (prevCityNorm && nextCityNorm && prevCityNorm !== nextCityNorm) {
+    venueMetadataMap.clear();
+    clearCurrentMapAndSidebar();
+    activeModalOpenId = openId;
+    try {
+      window.postMessage({ source: 'bms-maps-content', type: 'clear_venues' }, window.location.origin);
+    } catch (e) {}
+  }
 
-  // Ask MAIN-world bridge to rescan hydration globals in case they populated late
+  cityBadge.textContent = city;
+  currentCity = city;
+  lastScrapedCity = nextCityNorm;
+
+  // Initialize map immediately centered on city defaults while syncing latest bridge venues
+  initMap(city);
+
+  // Ask MAIN-world bridge to replay captured XHR/hydration venues before reading the list
   try {
     window.postMessage({ source: 'bms-maps-content', type: 'rescan' }, window.location.origin);
   } catch (e) {}
+  if (venueMetadataMap.size === 0) {
+    await new Promise(resolve => setTimeout(resolve, 60));
+    if (openId !== activeModalOpenId || !overlay.classList.contains('active')) return;
+  }
 
-  const city = scrapeCity();
-  cityBadge.textContent = city;
-  currentCity = city;
+  const theaters = scrapeTheaters(city);
+  theaterCountBadge.textContent = `${theaters.length} Theaters`;
 
-  // Initialize map immediately centered on defaults
-  initMap(city);
+  // Ensure user location state respects current browser geolocation permission
+  syncGeolocationPermission({ silentFetchIfGranted: !userCoords });
 
   // Scrape dates from BookMyShow and render selector dropdown
   const dates = scrapeDates();
@@ -2777,9 +3014,6 @@ function handleFabClick() {
     dateSelect.style.display = 'none';
   }
 
-  // Inject star icons on the main page for all theaters
-  injectStarsOnMainPage();
-
   if (theaters.length === 0) {
     if (theaterCountBadge) theaterCountBadge.style.display = 'none';
     const progressBadge = document.getElementById('bms-header-progress');
@@ -2791,7 +3025,7 @@ function handleFabClick() {
     return;
   }
 
-  if (userCoords) {
+  if (shouldShowUserLocationForCity(city)) {
     plotUserLocation();
   }
 
@@ -2822,46 +3056,81 @@ function injectFab() {
 console.log('[BMS Maps] Content script loaded successfully. Monitoring page...');
 
 let isInitialized = false;
-let injectTimeout = null;
 
 function checkUrlAndInit() {
+  if (!isExtensionContextValid()) {
+    if (spaWatcherInterval) {
+      clearInterval(spaWatcherInterval);
+      spaWatcherInterval = null;
+    }
+    return;
+  }
   const isBookingPage = window.location.pathname.includes('/buytickets');
   
   if (isBookingPage) {
     if (!isInitialized) {
       console.log('[BMS Maps] Booking page detected. Initializing extension UI...');
       isInitialized = true;
+      if (!lastScrapedCity) {
+        lastScrapedCity = normalizeCityName(scrapeCity());
+      }
       injectFab();
       
-      // Load favorites and inject stars initially
+      // Load persisted geocode cache and check geolocation permission
       loadExtensionData();
-      
-      // Watch the DOM for changes to ensure the FAB and page stars persist with a debounce
-      if (domObserver) {
-        domObserver.disconnect();
-      }
-      domObserver = new MutationObserver(() => {
-        if (injectTimeout) {
-          clearTimeout(injectTimeout);
-        }
-        injectTimeout = setTimeout(() => {
-          if (window.location.pathname.includes('/buytickets')) {
-            injectFab();
-            injectStarsOnMainPage(); // PERSIST star injection on BookMyShow listings
+
+      // If opened via cross-city Locate Me navigation, restore transient coordinates and open map
+      try {
+        const switchRaw = window.sessionStorage.getItem('bmsMapsLocateSwitch');
+        if (switchRaw) {
+          window.sessionStorage.removeItem('bmsMapsLocateSwitch');
+          const parsed = JSON.parse(switchRaw);
+          if (parsed && Number.isFinite(parsed.lat) && Number.isFinite(parsed.lon) && (Date.now() - parsed.ts < 30000)) {
+            userCoords = { lat: parsed.lat, lon: parsed.lon };
+            locateMeExplicit = true;
+            setTimeout(() => {
+              if (window.location.pathname.includes('/buytickets')) {
+                handleFabClick();
+              }
+            }, 300);
           }
-        }, 150);
-      });
-      domObserver.observe(document.body, { childList: true, subtree: true });
+        }
+      } catch (e) {}
     }
 
-    // Detect SPA client-side date/movie navigation changes (path change)
-    if (window.location.pathname !== lastPathname) {
-      console.log(`[BMS Maps] Date path changed: ${lastPathname} -> ${window.location.pathname}`);
-      lastPathname = window.location.pathname;
+    // Ensure floating Map button remains present across SPA re-renders
+    injectFab();
 
-      // Reset stars and page-specific venue metadata on date/page change
-      starredTheaters.clear();
-      venueMetadataMap.clear();
+    // Detect SPA client-side date/movie/city navigation changes (throttle city check when pathname unchanged)
+    const nowTick = Date.now();
+    const pathChanged = window.location.pathname !== lastPathname;
+    if (!pathChanged && (nowTick - lastIntervalCityCheckAt < 3000)) {
+      return;
+    }
+    lastIntervalCityCheckAt = nowTick;
+    const currentCityNorm = normalizeCityName(scrapeCity());
+    if (pathChanged || (currentCityNorm && lastScrapedCity && currentCityNorm !== lastScrapedCity)) {
+      console.log(`[BMS Maps] Route/city changed: ${lastPathname} (${lastScrapedCity}) -> ${window.location.pathname} (${currentCityNorm})`);
+      const prevPath = lastPathname;
+      const prevCityNorm = lastScrapedCity;
+      lastPathname = window.location.pathname;
+      lastScrapedCity = currentCityNorm;
+
+      // Prune stale venue metadata on date/city change while keeping entries that already match the new route
+      const prevPathCity = normalizeCityName((prevPath.match(/\/(?:movies|cinemas)\/([^/]+)\//i) || [])[1] || '');
+      const pathDateMatch = window.location.pathname.match(/\/(\d{8})(?:\?|#|$|\/)/);
+      const newPathDate = pathDateMatch ? pathDateMatch[1] : '';
+      const effectivePrevCity = prevPathCity || prevCityNorm;
+      const cityChanged = Boolean(effectivePrevCity && currentCityNorm && effectivePrevCity !== currentCityNorm);
+      for (const [k, meta] of venueMetadataMap.entries()) {
+        const metaCity = meta && (meta.citySlug || meta.batchCity);
+        const matchesCity = Boolean(metaCity && currentCityNorm && !doesVenueSlugConflictWithCity(metaCity, currentCityNorm));
+        const matchesDate = Boolean(newPathDate && meta && meta.batchDate && meta.batchDate === newPathDate);
+        const isFreshMatch = Boolean(meta && meta.fromBridge && matchesCity && (matchesDate || (cityChanged && (!meta.batchDate || !newPathDate))));
+        if (!isFreshMatch) {
+          venueMetadataMap.delete(k);
+        }
+      }
 
       // Auto-reload the map if it's currently open
       const overlay = document.getElementById('bms-map-modal-overlay');
@@ -2877,37 +3146,26 @@ function checkUrlAndInit() {
 
         // Wait 1000ms for BookMyShow page DOM to finish rendering the new set of theater rows!
         setTimeout(() => {
-          console.log('[BMS Maps] Reloading theaters list after date transition delay...');
-          handleFabClick();
+          const activeOverlay = document.getElementById('bms-map-modal-overlay');
+          if (activeOverlay && activeOverlay.classList.contains('active')) {
+            console.log('[BMS Maps] Reloading theaters list after date transition delay...');
+            handleFabClick();
+          }
         }, 1000);
       } else {
         // Clear stale cached markers/results from previous path while modal is closed
         clearCurrentMapAndSidebar();
-        // Remove old injected stars and re-inject after a delay
-        document.querySelectorAll('.bms-main-page-star').forEach(el => el.remove());
-        setTimeout(() => {
-          console.log('[BMS Maps] Re-injecting stars after date change delay...');
-          injectStarsOnMainPage();
-        }, 500);
       }
     }
-  } else {
-    // Clean up FAB, observer, timers, and active geocoding when navigating away
-    if (injectTimeout) {
-      clearTimeout(injectTimeout);
-      injectTimeout = null;
-    }
-    if (domObserver) {
-      domObserver.disconnect();
-      domObserver = null;
-    }
+  } else if (isInitialized || document.getElementById('bms-map-fab-btn')) {
+    // Clean up FAB and active geocoding once when navigating away
     clearCurrentMapAndSidebar();
     const fab = document.getElementById('bms-map-fab-btn');
     if (fab) {
       console.log('[BMS Maps] Navigated away from booking page. Cleaning up UI...');
       fab.remove();
-      isInitialized = false;
     }
+    isInitialized = false;
   }
 }
 
@@ -2919,4 +3177,4 @@ if (document.readyState === 'complete' || document.readyState === 'interactive')
 }
 
 // Interval monitors SPA routing updates
-setInterval(checkUrlAndInit, 1000);
+spaWatcherInterval = setInterval(checkUrlAndInit, 1000);

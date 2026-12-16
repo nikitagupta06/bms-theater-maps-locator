@@ -361,39 +361,6 @@
   border-color: #f84464 !important;
 }
 
-.bms-starred-filter-btn {
-  flex-shrink: 0 !important;
-  padding: 6px 10px !important;
-  border-radius: 6px !important;
-  font-size: 11px !important;
-  font-weight: 600 !important;
-  font-family: inherit !important;
-  cursor: pointer !important;
-  border: 1px solid #d1d5db !important;
-  transition: all 0.15s ease !important;
-}
-
-.bms-theme-dark .bms-starred-filter-btn {
-  background: #232834 !important;
-  border-color: rgba(255, 255, 255, 0.14) !important;
-  color: rgba(255, 255, 255, 0.78) !important;
-}
-
-.bms-theme-light .bms-starred-filter-btn {
-  background: #ffffff !important;
-  color: #4b5563 !important;
-}
-
-.bms-starred-filter-btn.active {
-  background: rgba(255, 152, 0, 0.16) !important;
-  border-color: #ff9800 !important;
-  color: #d97706 !important;
-}
-
-.bms-theme-dark .bms-starred-filter-btn.active {
-  color: #fbbf24 !important;
-}
-
 /* Sidebar List */
 .bms-sidebar-list {
   flex: 1 !important;
@@ -748,58 +715,6 @@
 .bms-theme-dark .leaflet-control-attribution a {
   color: #ff6c84 !important;
 }
-
-/* Sidebar Favorite Star Animation */
-.bms-sidebar-star {
-  transition: transform 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important;
-}
-
-.bms-sidebar-star:hover {
-  transform: scale(1.22) !important;
-}
-
-.bms-sidebar-star:active {
-  transform: scale(0.9) !important;
-}
-
-/* Main Page Star Injection Styling */
-.bms-main-page-star {
-  display: inline-flex !important;
-  align-items: center !important;
-  vertical-align: middle !important;
-  margin-left: 8px !important;
-  cursor: pointer !important;
-  transition: transform 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important;
-}
-
-.bms-main-page-star:hover {
-  transform: scale(1.25) !important;
-}
-
-.bms-main-page-star:active {
-  transform: scale(0.9) !important;
-}
-
-.bms-star-svg {
-  transition: fill 0.2s, transform 0.2s !important;
-}
-
-/* Popup Favorite Star Animation */
-.bms-popup-star {
-  display: inline-flex !important;
-  align-items: center !important;
-  cursor: pointer !important;
-  transition: transform 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important;
-}
-
-.bms-popup-star:hover {
-  transform: scale(1.22) !important;
-}
-
-.bms-popup-star:active {
-  transform: scale(0.9) !important;
-}
-
 
 /* Select Dropdown Styling */
 .bms-map-input {

@@ -22,8 +22,8 @@ BookMyShow lets you sort theaters by straight-line distance, which doesn't tell 
   Adds a floating **View on Map** button on `*://*.bookmyshow.com/*` booking (`/buytickets`) pages, opening a split map and venue list powered by **Leaflet 1.9.4**.
 - **Automatic Theater Location Lookup**  
   Resolves cinema coordinates automatically using BookMyShow venue data first, followed by keyless **Photon (`photon.komoot.io`) → OpenStreetMap Nominatim (`nominatim.openstreetmap.org`) → Approximate Area** lookups within city bounds (`75 km`). Exact matches appear as red pins, area fallbacks appear as amber **`Approx area`** pins, and unresolvable entries are labeled **`Location unavailable`** in the sidebar.
-- **Search, ★ Starred Filter & Straight-Line Distance**  
-  Filter theaters live (`Search mall or area...`), star favorite venues across both BookMyShow and the map, toggle **★ Starred**, and optionally click **Locate Me** for straight-line (`km`) distance estimates from your location.
+- **Live Search & Straight-Line Distance**  
+  Filter theaters live (`Search mall or area...`), and click **Locate Me** for straight-line (`km`) distance estimates from your location (auto-switching BookMyShow to your local city if you're browsing a different city).
 - **Popup Actions & Available Date Switching**  
   Each map pin includes **Google Maps** directions and **Showtimes ↓** (closes the map and scrolls directly to that cinema's row on BookMyShow, or links to its venue page). The modal date selector mirrors available dates from BookMyShow and refreshes pins when changed.
 - **Light/Dark Theme, Resilient Tiles & Local Cache**  
@@ -37,7 +37,7 @@ BookMyShow lets you sort theaters by straight-line distance, which doesn't tell 
 | :--- | :--- |
 | [`manifest.json`](manifest.json) | Manifest V3 setup (`storage` permission, explicit geocoder host permissions, dual-world scripts, `16`/`48`/`128` icons). |
 | [`page_bridge.js`](page_bridge.js) | `document_start` script in `MAIN` world; passively captures hydration/network venue metadata and performs validated same-origin venue showcase fetches. |
-| [`content.js`](content.js) | `document_idle` content script; manages DOM scraping, persistent cache, Leaflet map modal, sidebar filters, star synchronization, and user-action isolation. |
+| [`content.js`](content.js) | `document_idle` content script; manages DOM scraping, persistent pin cache, Leaflet map modal, sidebar search, and showtime navigation. |
 | [`content.css`](content.css) | Scoped styles (`bms-*`) for light/dark modal themes, sidebar filters, custom markers, and pin popups. |
 | [`background.js`](background.js) | Manifest V3 Service Worker handling keyless Photon/Nominatim geocoding, rate-limit backoff, and city-bounds validation. |
 | [`leaflet.js`](leaflet.js) / [`leaflet.css`](leaflet.css) | Bundled Leaflet `1.9.4` library for CSP-safe local extension execution. |
@@ -47,7 +47,7 @@ BookMyShow lets you sort theaters by straight-line distance, which doesn't tell 
 
 ## Privacy & Security Design
 
-- **100% Client-Side:** Runs purely in your browser; saved stars, optional user coordinates, and geocode caches stay locally in `chrome.storage.local`.
+- **100% Client-Side:** Runs purely in your browser; exact cinema pin coordinates cache locally (`chrome.storage.local`) while session GPS location remains strictly in memory when Location access is enabled.
 - **Cross-World & Message Isolation:** Validates `event.origin` on `window.postMessage` bridge messages, validates `sender.id` in the service worker, and strictly restricts `venueCode` parameters (`^[A-Za-z0-9_-]{2,12}$`).
 - **Privacy-Preserving Geocoding:** Sends `referrerPolicy: 'no-referrer'` and `credentials: 'omit'` on external geocoder requests so BookMyShow page cookies and referrers stay private in the browser.
 - **DOM & URL Sanitization:** Escapes rendered venue metadata before HTML/attribute insertion and validates external links (`sanitizeBmsUrl`) to safe origins.

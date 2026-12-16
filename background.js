@@ -550,6 +550,80 @@ function isValidExtensionSender(sender) {
   return !chrome.runtime || !chrome.runtime.id || !sender || sender.id === chrome.runtime.id;
 }
 
+function normalizeReverseCityName(rawCity) {
+  if (typeof rawCity !== 'string') return '';
+  let city = rawCity
+    .replace(/\b(District|Metropolitan|Tehsil|Taluka|Subdistrict|Division|Nagar Nigam|Mandal)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const lower = city.toLowerCase();
+  if (lower === 'bangalore') return 'Bengaluru';
+  if (lower === 'gurgaon') return 'Gurugram';
+  if (lower === 'new delhi' || lower === 'delhi ncr') return 'Delhi';
+  if (lower === 'bombay') return 'Mumbai';
+  if (lower === 'madras') return 'Chennai';
+  if (lower === 'calcutta') return 'Kolkata';
+  return city;
+}
+
+async function reverseGeocodeCity(lat, lon) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < 6 || lat > 38 || lon < 68 || lon > 98) {
+    return null;
+  }
+
+  // 1. Keyless Photon reverse lookup (scan returned features preferring city/town before county/district)
+  try {
+    const photonUrl = `https://photon.komoot.io/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`;
+    const resp = await fetch(photonUrl, {
+      referrerPolicy: 'no-referrer',
+      credentials: 'omit',
+      headers: { 'Accept': 'application/json' }
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const features = data && Array.isArray(data.features) ? data.features.slice(0, 4) : [];
+      for (const feat of features) {
+        const props = feat && feat.properties;
+        const primary = normalizeReverseCityName(props && (props.city || props.town));
+        if (primary) return { city: primary };
+      }
+      for (const feat of features) {
+        const props = feat && feat.properties;
+        const secondary = normalizeReverseCityName(props && (props.state_district || props.county || props.district));
+        if (secondary) return { city: secondary };
+      }
+    }
+  } catch (e) {
+    console.warn('[BMS Maps] Photon reverse geocode error:', e);
+  }
+
+  // 2. Fallback Nominatim reverse lookup (respects cooldown)
+  if (Date.now() < nominatimBlockedUntil) return null;
+  try {
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const nomUrl = `https://nominatim.openstreetmap.org/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&format=json&zoom=10&addressdetails=1`;
+    const resp = await fetch(nomUrl, {
+      referrerPolicy: 'no-referrer',
+      credentials: 'omit',
+      headers: { 'Accept': 'application/json' }
+    });
+    if (resp.status === 429 || resp.status === 403 || resp.status === 418) {
+      nominatimBlockedUntil = Date.now() + 60000;
+      return null;
+    }
+    if (resp.ok) {
+      const data = await resp.json();
+      const addr = data && data.address ? data.address : {};
+      const cityCandidate = addr.city || addr.town || addr.state_district || addr.county || addr.village || '';
+      const cleanCity = normalizeReverseCityName(cityCandidate);
+      if (cleanCity) return { city: cleanCity };
+    }
+  } catch (e) {
+    console.warn('[BMS Maps] Nominatim reverse geocode error:', e);
+  }
+  return null;
+}
+
 // Listen for runtime Port connections from Content Script
 chrome.runtime.onConnect.addListener((port) => {
   if (!isValidExtensionSender(port.sender)) {
@@ -679,6 +753,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         console.error(`Error in fallback geocoding for "${theater}":`, err);
         sendResponse({ name: theater, success: false });
       });
+    return true;
+  }
+  if (request && request.action === 'reverseGeocodeCity') {
+    const lat = parseFloat(request.lat);
+    const lon = parseFloat(request.lon);
+    reverseGeocodeCity(lat, lon)
+      .then(result => sendResponse(result || { city: '' }))
+      .catch(() => sendResponse({ city: '' }));
     return true;
   }
 });
